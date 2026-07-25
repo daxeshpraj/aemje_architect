@@ -1,0 +1,18 @@
+node_modules/
+.env
+__pycache__/
+*.pyc
+build/
+dist/
+.Aemje Architect
+test_reports/
+memory/
+*.zip
+*.msi
+backend/uploads/
+backend/logs/
+.emergent/
+scratch/
+.gemini/
+*.log
+*.dump

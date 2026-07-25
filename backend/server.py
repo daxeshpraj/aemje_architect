@@ -1,0 +1,2960 @@
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, UploadFile, File, Query
+from fastapi.security import OAuth2PasswordBearer
+from fastapi.staticfiles import StaticFiles
+import shutil
+
+from fastapi.responses import JSONResponse
+from fastapi.encoders import jsonable_encoder
+import pandas as pd
+import io
+from contextlib import asynccontextmanager
+from dotenv import load_dotenv
+from starlette.middleware.cors import CORSMiddleware
+import os
+import logging
+from pathlib import Path
+from typing import List, Optional
+import uuid
+from datetime import datetime, timezone, tzinfo, timedelta
+from enum import Enum
+from sqlmodel import SQLModel, Field, Session, create_engine, select, Relationship
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy import text, extract
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+
+ROOT_DIR = Path(__file__).parent
+load_dotenv(ROOT_DIR / '.env')
+
+# Database connection
+DATABASE_URL = os.environ.get(
+    'DATABASE_URL', 
+    'postgresql+asyncpg://postgres:Daxesh%249173@localhost:5432/aemje_architect_db'
+)
+engine = create_async_engine(DATABASE_URL, echo=False)
+async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+async def get_session() -> AsyncSession:
+    async with async_session() as session:
+        yield session
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Create tables on startup
+    async with engine.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all)
+        
+        # Add missing columns to existing tables if they don't exist
+        migrations = [
+            "ALTER TABLE vendor ADD COLUMN IF NOT EXISTS vendor_type_id VARCHAR",
+            "ALTER TABLE staff ADD COLUMN IF NOT EXISTS designation_id VARCHAR",
+            "ALTER TABLE stafftransaction ADD COLUMN IF NOT EXISTS paid_by VARCHAR",
+            "ALTER TABLE loanrepayment ADD COLUMN IF NOT EXISTS type VARCHAR DEFAULT 'RETURNED'",
+            "ALTER TABLE loanrepayment ADD COLUMN IF NOT EXISTS person_name VARCHAR",
+            "ALTER TABLE generalexpense ADD COLUMN IF NOT EXISTS added_by VARCHAR",
+            "ALTER TABLE generalexpense ADD COLUMN IF NOT EXISTS paid_by VARCHAR",
+            "ALTER TABLE serviceexpense ADD COLUMN IF NOT EXISTS paid_by VARCHAR",
+            "ALTER TABLE stafftransaction ADD COLUMN IF NOT EXISTS ledger_type VARCHAR DEFAULT 'BANK'",
+            "ALTER TABLE stafftransaction ADD COLUMN IF NOT EXISTS person_name VARCHAR",
+            "ALTER TABLE stafftransaction ALTER COLUMN staff_id DROP NOT NULL",
+            "ALTER TABLE \"user\" ADD COLUMN IF NOT EXISTS linked_staff_id VARCHAR",
+            "ALTER TABLE \"user\" ADD COLUMN IF NOT EXISTS profile_image VARCHAR",
+            "ALTER TABLE project ADD COLUMN IF NOT EXISTS parent_id VARCHAR",
+            "ALTER TABLE project ADD COLUMN IF NOT EXISTS profit_distributed BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE customerpayment ADD COLUMN IF NOT EXISTS scope_id VARCHAR",
+            "UPDATE looseexpense SET category = 'Extra Work' WHERE category = 'Miscellaneous'",
+            "ALTER TABLE vendorcontract ADD COLUMN IF NOT EXISTS description VARCHAR",
+        ]
+        
+        for m in migrations:
+            try:
+                await conn.execute(text(m))
+            except Exception as e:
+                logging.warning(f"Migration step failed: {m} - {e}")
+
+        # Complex migrations
+        try:
+            await conn.execute(text("""
+                UPDATE loanrepayment 
+                SET person_name = (SELECT person_name FROM personalloan WHERE personalloan.id = loanrepayment.loan_id)
+                WHERE person_name IS NULL
+            """))
+        except: pass
+
+        try:
+            await conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS projectscope (
+                    id VARCHAR PRIMARY KEY,
+                    project_id VARCHAR NOT NULL REFERENCES project(id),
+                    name VARCHAR NOT NULL,
+                    contract_amount FLOAT NOT NULL,
+                    created_at TIMESTAMP
+                )
+            """))
+        except: pass
+
+        try:
+            await conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS vendorcontract (
+                    id VARCHAR PRIMARY KEY,
+                    vendor_id VARCHAR REFERENCES vendor(id),
+                    project_id VARCHAR REFERENCES project(id),
+                    contract_amount FLOAT NOT NULL,
+                    status VARCHAR DEFAULT 'ACTIVE',
+                    created_at TIMESTAMP
+                )
+            """))
+        except: pass
+
+        try:
+            await conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS customer (
+                    id VARCHAR PRIMARY KEY,
+                    name VARCHAR NOT NULL,
+                    contact_number VARCHAR,
+                    email VARCHAR,
+                    address VARCHAR,
+                    created_at TIMESTAMP
+                )
+            """))
+        except: pass
+
+        try:
+            await conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS inquiry (
+                    id VARCHAR PRIMARY KEY,
+                    customer_id VARCHAR NOT NULL REFERENCES customer(id),
+                    inquiry_date TIMESTAMP NOT NULL,
+                    project_type VARCHAR NOT NULL,
+                    source VARCHAR NOT NULL,
+                    reference_by VARCHAR,
+                    approx_budget FLOAT,
+                    design_charge FLOAT,
+                    square_foot FLOAT,
+                    service_requested VARCHAR,
+                    description VARCHAR,
+                    status VARCHAR NOT NULL,
+                    created_at TIMESTAMP
+                )
+            """))
+        except: pass
+
+        try:
+            await conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS looseexpense (
+                    id VARCHAR PRIMARY KEY,
+                    project_id VARCHAR NOT NULL REFERENCES project(id),
+                    vendor_name VARCHAR NOT NULL,
+                    amount FLOAT NOT NULL,
+                    date TIMESTAMP NOT NULL,
+                    category VARCHAR NOT NULL,
+                    description VARCHAR,
+                    payment_mode VARCHAR NOT NULL,
+                    added_by VARCHAR,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """))
+        except: pass
+
+        try:
+            await conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS serviceexpense (
+                    id VARCHAR PRIMARY KEY,
+                    service_name VARCHAR NOT NULL,
+                    vendor_name VARCHAR,
+                    amount FLOAT NOT NULL,
+                    date TIMESTAMP NOT NULL,
+                    category VARCHAR NOT NULL,
+                    description VARCHAR,
+                    payment_mode VARCHAR NOT NULL,
+                    added_by VARCHAR,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """))
+        except: pass
+
+        try:
+            await conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS projectadditionalwork (
+                    id VARCHAR PRIMARY KEY,
+                    project_id VARCHAR NOT NULL REFERENCES project(id),
+                    title VARCHAR NOT NULL,
+                    amount FLOAT NOT NULL,
+                    date TIMESTAMP NOT NULL,
+                    description VARCHAR,
+                    created_at TIMESTAMP
+                )
+            """))
+        except: pass
+
+        try:
+            await conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS partnerprojectshare (
+                    id VARCHAR PRIMARY KEY,
+                    partner_id VARCHAR REFERENCES staff(id),
+                    project_id VARCHAR REFERENCES project(id),
+                    profit_percentage FLOAT NOT NULL DEFAULT 0.0,
+                    created_at TIMESTAMP
+                )
+            """))
+        except: pass
+
+        await conn.commit()
+    
+    # Pre-populate masters if empty
+    async with async_session() as session:
+        # Vendor Types
+        vt_res = await session.execute(select(VendorTypeMaster))
+        if not vt_res.scalars().first():
+            for vt in VendorType:
+                session.add(VendorTypeMaster(name=vt.value))
+        
+        # Designations
+        d_res = await session.execute(select(DesignationMaster))
+        if not d_res.scalars().first():
+            # Initial designations from staff table if any
+            staff_res = await session.execute(select(Staff))
+            staff_members = staff_res.scalars().all()
+            designations = {s.designation for s in staff_members if s.designation}
+            for d in designations:
+                session.add(DesignationMaster(name=d))
+            if not designations:
+                session.add(DesignationMaster(name="Architect"))
+                session.add(DesignationMaster(name="Draftsman"))
+                session.add(DesignationMaster(name="Interior Designer"))
+        
+        await session.commit()
+
+        # Migrate existing Vendors to use vendor_type_id
+        vt_map = {vt.name: vt.id for vt in (await session.execute(select(VendorTypeMaster))).scalars().all()}
+        vendors_res = await session.execute(select(Vendor).where(Vendor.vendor_type_id == None))
+        for v in vendors_res.scalars().all():
+            if v.vendor_type and v.vendor_type.value in vt_map:
+                v.vendor_type_id = vt_map[v.vendor_type.value]
+                session.add(v)
+        
+        # Migrate existing Staff to use designation_id
+        d_map = {d.name: d.id for d in (await session.execute(select(DesignationMaster))).scalars().all()}
+        staff_res = await session.execute(select(Staff).where(Staff.designation_id == None))
+        for s in staff_res.scalars().all():
+            if s.designation and s.designation in d_map:
+                s.designation_id = d_map[s.designation]
+                session.add(s)
+
+        # Permissions
+        p_res = await session.execute(select(PermissionMapping))
+        if not p_res.scalars().first():
+            # Defaults for ADMIN
+            modules = ['dashboard', 'projects', 'procurement', 'vendors', 'staff', 'expenses', 'reports', 'user-management', 'role-management', 'master-settings']
+            for m in modules:
+                session.add(PermissionMapping(role='ADMIN', module_id=m, is_enabled=True))
+            
+            # Defaults for STAFF
+            staff_modules = ['dashboard', 'projects', 'procurement', 'vendors', 'expenses']
+            for m in staff_modules:
+                session.add(PermissionMapping(role='STAFF', module_id=m, is_enabled=True))
+            
+            # Defaults for USER
+            user_modules = ['dashboard', 'projects']
+            for m in user_modules:
+                session.add(PermissionMapping(role='USER', module_id=m, is_enabled=True))
+
+        await session.commit()
+    yield
+    # Cleanup logic if needed
+
+app = FastAPI(lifespan=lifespan)
+API_PREFIX = os.environ.get("API_PREFIX", "/api")
+api_router = APIRouter()
+
+import traceback
+
+from fastapi.exceptions import RequestValidationError
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request, exc):
+    return JSONResponse(
+        status_code=422,
+        content={"detail": "Validation Error", "errors": exc.errors(), "body": exc.body},
+    )
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request, exc):
+    return JSONResponse(
+        status_code=500,
+        content={"detail": str(exc), "traceback": traceback.format_exc()},
+    )
+
+# CORS Middleware
+cors_origins_str = os.environ.get("CORS_ORIGINS", "http://localhost,http://localhost:3000,http://localhost:80,http://localhost:8080")
+cors_origins = [origin.strip() for origin in cors_origins_str.split(",")]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=cors_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Auth Configuration
+SECRET_KEY = os.environ.get("JWT_SECRET_KEY", "aemje-architect-secure-secret-key-2026")
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7 # 7 days
+
+pwd_context = CryptContext(schemes=["bcrypt", "pbkdf2_sha256"], deprecated="auto")
+
+
+
+# Static files (uploads)
+UPLOAD_DIR = ROOT_DIR / "uploads"
+UPLOAD_DIR.mkdir(exist_ok=True)
+app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
+
+# Enums
+class Role(str, Enum):
+    ADMIN = "ADMIN"
+    STAFF = "STAFF"
+    USER = "USER"
+    
+    @classmethod
+    def _missing_(cls, value):
+        if isinstance(value, str):
+            for member in cls:
+                if member.value.upper() == value.upper():
+                    return member
+        return None
+
+class ProjectType(str, Enum):
+    TURNKEY = "TURNKEY"
+    CONSULTATION = "CONSULTATION"
+    
+    @classmethod
+    def _missing_(cls, value):
+        if isinstance(value, str):
+            for member in cls:
+                if member.value.upper() == value.upper():
+                    return member
+        return None
+
+class ProjectStatus(str, Enum):
+    ACTIVE = "ACTIVE"
+    COMPLETED = "COMPLETED"
+    ON_HOLD = "ON_HOLD"
+    
+    @classmethod
+    def _missing_(cls, value):
+        if isinstance(value, str):
+            for member in cls:
+                if member.value.upper() == value.upper():
+                    return member
+        return None
+
+class VendorType(str, Enum):
+    FURNITURE_CARPENTER = "FURNITURE_CARPENTER"
+    CEILING_POP = "CEILING_POP"
+    PLYWOOD = "PLYWOOD"
+    ELECTRIC = "ELECTRIC"
+    DECOR_PAINTER = "DECOR_PAINTER"
+    OTHER = "OTHER"
+    
+    @classmethod
+    def _missing_(cls, value):
+        if isinstance(value, str):
+            for member in cls:
+                if member.value.upper() == value.upper():
+                    return member
+        return None
+
+class InquirySource(str, Enum):
+    SOCIAL_MEDIA = "Social Media"
+    WALK_IN = "Walk-in"
+    REFERENCE = "Reference"
+    WEBSITE = "Website"
+    OTHER = "Other"
+
+class InquiryStatus(str, Enum):
+    NEW = "NEW"
+    CONTACTED = "CONTACTED"
+    PROPOSAL_SENT = "PROPOSAL_SENT"
+    NEGOTIATION = "NEGOTIATION"
+    CONVERTED = "CONVERTED"
+    LOST = "LOST"
+
+class PaymentMode(str, Enum):
+    CASH = "CASH"
+    BANK_TRANSFER = "BANK_TRANSFER"
+    CHEQUE = "CHEQUE"
+    CREDIT_CARD = "CREDIT_CARD"
+    UPI = "UPI"
+    
+    @classmethod
+    def _missing_(cls, value):
+        if isinstance(value, str):
+            for member in cls:
+                if member.value.upper() == value.upper():
+                    return member
+        return None
+
+class ExpenseCategory(str, Enum):
+    OFFICE_SUPPLIES = "Office Supplies"
+    SOFTWARE = "Software & Tools"
+    MARKETING = "Marketing & Advertising"
+    UTILITIES = "Utilities"
+    CLIENT_MEETING = "Client Meetings"
+    TRANSPORTATION = "Transportation"
+    MISCELLANEOUS = "Miscellaneous"
+    EXTRA_WORK = "Extra Work"
+    
+    # Aliases to handle cases where SQLAlchemy looks up by value instead of name
+    Miscellaneous = "Miscellaneous"
+    Software_Tools = "Software & Tools"
+    Office_Supplies = "Office Supplies"
+    Marketing_Advertising = "Marketing & Advertising"
+    Utilities = "Utilities"
+    Client_Meetings = "Client Meetings"
+    Transportation = "Transportation"
+    Extra_Work = "Extra Work"
+    
+    @classmethod
+    def _missing_(cls, value):
+        if not value:
+            return None
+        if isinstance(value, str):
+            # Try exact match first
+            for member in cls:
+                if member.value == value:
+                    return member
+            # Try case-insensitive and underscore-insensitive match
+            normalized_value = value.upper().replace(" ", "_")
+            for member in cls:
+                if member.name == normalized_value or member.value.upper().replace(" ", "_") == normalized_value:
+                    return member
+        return None
+
+class StaffType(str, Enum):
+    EMPLOYEE = "EMPLOYEE"
+    PARTNER = "PARTNER"
+    
+    @classmethod
+    def _missing_(cls, value):
+        if isinstance(value, str):
+            for member in cls:
+                if member.value.upper() == value.upper():
+                    return member
+        return None
+
+class StaffTransactionType(str, Enum):
+    ADVANCE = "ADVANCE"
+    EXPENSE = "EXPENSE"
+    SALARY = "SALARY"
+    SETTLEMENT = "SETTLEMENT"
+    PROFIT_SHARE = "PROFIT_SHARE"
+    
+    @classmethod
+    def _missing_(cls, value):
+        if isinstance(value, str):
+            for member in cls:
+                if member.value.upper() == value.upper():
+                    return member
+        return None
+
+class LoanType(str, Enum):
+    HELP = "HELP"
+
+class LoanStatus(str, Enum):
+    PAID = "PAID"
+    RETURNED = "RETURNED"
+
+class LoanTransactionType(str, Enum):
+    GIVEN = "GIVEN"
+    RETURNED = "RETURNED"
+
+# SQL Models
+class Customer(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    name: str = Field(index=True)
+    contact_number: Optional[str] = None
+    email: Optional[str] = None
+    address: Optional[str] = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+class Inquiry(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    customer_id: str = Field(foreign_key="customer.id")
+    inquiry_date: datetime
+    project_type: str # TURNKEY, CONSULTATION
+    source: InquirySource = InquirySource.OTHER
+    reference_by: Optional[str] = None
+    approx_budget: Optional[float] = 0
+    design_charge: Optional[float] = 0
+    square_foot: Optional[float] = 0
+    service_requested: Optional[str] = None
+    description: Optional[str] = None
+    status: InquiryStatus = InquiryStatus.NEW
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+class VendorTypeMaster(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    name: str = Field(index=True, unique=True)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+class DesignationMaster(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    name: str = Field(index=True, unique=True)
+
+class PermissionMapping(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    role: str = Field(index=True) # ADMIN, STAFF, USER
+    module_id: str = Field(index=True) # e.g. 'procurement', 'dashboard'
+    is_enabled: bool = Field(default=True)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+class PartnerShare(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    project_id: str = Field(foreign_key="project.id")
+    staff_id: str
+    share_percentage: float
+
+class ProjectScope(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    project_id: str = Field(foreign_key="project.id")
+    name: str # e.g. 'Civil', 'Interior'
+    contract_amount: float
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+class Project(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    name: str
+    client_name: str
+    project_type: ProjectType
+    contract_amount: Optional[float] = None
+    status: ProjectStatus = ProjectStatus.ACTIVE
+    start_date: datetime
+    end_date: Optional[datetime] = None
+    description: Optional[str] = None
+    profit_distributed: bool = False
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+class Vendor(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    name: str
+    vendor_type_id: Optional[str] = Field(default=None, foreign_key="vendortypemaster.id")
+    vendor_type: Optional[VendorType] = None # Deprecated, use vendor_type_id
+    contact_number: Optional[str] = None
+    email: Optional[str] = None
+    address: Optional[str] = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+class VendorPayment(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    vendor_id: str = Field(foreign_key="vendor.id")
+    project_id: str = Field(foreign_key="project.id")
+    amount: float
+    payment_date: datetime
+    payment_mode: PaymentMode
+    description: Optional[str] = None
+    invoice_number: Optional[str] = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+class VendorContract(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    vendor_id: str = Field(foreign_key="vendor.id")
+    project_id: str = Field(foreign_key="project.id")
+    contract_amount: float
+    description: Optional[str] = None
+    status: str = Field(default="ACTIVE") # ACTIVE, COMPLETED
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+class CustomerPayment(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    project_id: str = Field(foreign_key="project.id")
+    scope_id: Optional[str] = Field(default=None, foreign_key="projectscope.id")
+    amount: float
+    payment_date: datetime
+    payment_mode: PaymentMode
+    description: Optional[str] = None
+    receipt_number: Optional[str] = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+class GeneralExpense(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    title: str
+    amount: float
+    category: ExpenseCategory
+    date: datetime
+    description: Optional[str] = None
+    payment_mode: PaymentMode
+    paid_by: Optional[str] = None
+    added_by: Optional[str] = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+class LooseExpense(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    project_id: str = Field(foreign_key="project.id")
+    vendor_name: str
+    amount: float
+    date: datetime
+    category: str
+    description: Optional[str] = None
+    payment_mode: PaymentMode
+    added_by: Optional[str] = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+class ServiceExpense(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    service_name: str
+    vendor_name: Optional[str] = None
+    amount: float
+    date: datetime
+    category: str
+    description: Optional[str] = None
+    payment_mode: PaymentMode
+    paid_by: Optional[str] = None
+    added_by: Optional[str] = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+class Staff(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    name: str
+    staff_type: StaffType
+    designation_id: Optional[str] = Field(default=None, foreign_key="designationmaster.id")
+    designation: Optional[str] = None # Deprecated, use designation_id
+    contact_number: Optional[str] = None
+    email: Optional[str] = None
+    address: Optional[str] = None
+    monthly_salary: Optional[float] = None
+    join_date: datetime
+    is_active: bool = True
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+class StaffTransaction(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    staff_id: Optional[str] = Field(default=None, foreign_key="staff.id")
+    person_name: Optional[str] = None
+    transaction_type: StaffTransactionType
+    amount: float
+    transaction_date: datetime
+    project_id: Optional[str] = Field(default=None, foreign_key="project.id")
+    description: Optional[str] = None
+    is_advance: bool = False
+    reference_number: Optional[str] = None
+    paid_by: Optional[str] = None
+    ledger_type: str = Field(default="BANK")
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+class PersonMaster(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    name: str = Field(index=True)
+    ledger_type: str = Field(default="BANK")
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+class PersonalLoan(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    person_name: str
+    loan_type: LoanType
+    amount: float
+    given_date: datetime
+    purpose: Optional[str] = None
+    contact_number: Optional[str] = None
+    address: Optional[str] = None
+    status: LoanStatus = LoanStatus.PAID
+    expected_return_date: Optional[datetime] = None
+    payment_mode: PaymentMode
+    notes: Optional[str] = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+class LoanRepayment(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    loan_id: str = Field(foreign_key="personalloan.id")
+    amount: float
+    repayment_date: datetime
+    payment_mode: PaymentMode
+    type: LoanTransactionType = LoanTransactionType.RETURNED
+    person_name: Optional[str] = None # Denormalized for easier DB review
+    notes: Optional[str] = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+class LoosePurchase(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    item_name: str
+    vendor_name: str
+    project_id: str = Field(foreign_key="project.id")
+    date: datetime
+    added_by: str  # Username of the staff member
+    image_url: Optional[str] = None
+    status: str = Field(default="ORDERED")
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+
+class ProjectAdditionalWork(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    project_id: str = Field(foreign_key="project.id")
+    title: str
+    amount: float
+    date: datetime
+    description: Optional[str] = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+
+class ProjectDiscount(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    project_id: str = Field(foreign_key="project.id")
+    title: str
+    amount: float
+    date: datetime
+    description: Optional[str] = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+
+class User(SQLModel, table=True):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    username: str = Field(index=True, unique=True)
+    full_name: str
+    hashed_password: str
+    role: Role = Role.USER
+    linked_staff_id: Optional[str] = Field(default=None, foreign_key="staff.id")
+    profile_image: Optional[str] = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/auth/login", auto_error=False)
+
+async def get_current_user(token: str = Depends(oauth2_scheme), session: AsyncSession = Depends(get_session)):
+    credentials_exception = HTTPException(
+        status_code=401,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    if not token:
+        raise credentials_exception
+        
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        username: str = payload.get("sub")
+        if username is None:
+            raise credentials_exception
+    except JWTError:
+        raise credentials_exception
+    
+    statement = select(User).where(User.username == username)
+    result = await session.execute(statement)
+    user = result.scalar_one_or_none()
+    
+    if user is None:
+        raise credentials_exception
+    return user
+
+async def get_admin_user(current_user: User = Depends(get_current_user)):
+    if current_user.role != Role.ADMIN:
+        raise HTTPException(status_code=403, detail="Not enough permissions")
+    return current_user
+
+
+# Pydantic models for API Input
+from pydantic import BaseModel as PydanticBaseModel
+
+class PartnerShareInput(PydanticBaseModel):
+    staff_id: str
+    share_percentage: float
+
+class ProjectScopeInput(PydanticBaseModel):
+    name: str
+    contract_amount: float
+
+class ProjectCreate(PydanticBaseModel):
+    name: str
+    client_name: str
+    project_type: ProjectType
+    contract_amount: Optional[float] = None
+    status: ProjectStatus = ProjectStatus.ACTIVE
+    start_date: datetime
+    end_date: Optional[datetime] = None
+    description: Optional[str] = None
+    partner_shares: List[PartnerShareInput] = []
+    scopes: List[ProjectScopeInput] = []
+
+class ProjectUpdate(PydanticBaseModel):
+    name: Optional[str] = None
+    client_name: Optional[str] = None
+    project_type: Optional[ProjectType] = None
+    contract_amount: Optional[float] = None
+    status: Optional[ProjectStatus] = None
+    start_date: Optional[datetime] = None
+    end_date: Optional[datetime] = None
+    description: Optional[str] = None
+    partner_shares: Optional[List[PartnerShareInput]] = None
+    scopes: Optional[List[ProjectScopeInput]] = None
+
+
+class LoginInput(PydanticBaseModel):
+    username: str
+    password: str
+
+class UserCreate(PydanticBaseModel):
+    username: str
+    full_name: str
+    password: str
+    role: Role = Role.USER
+
+# Helper to include partner shares in project response
+# Helper to normalize datetimes for database
+def normalize_dt(dt):
+    if dt is None:
+        return None
+    if isinstance(dt, str):
+        try:
+            # Handle potential Z suffix or offset
+            clean_dt = dt.replace('Z', '+00:00')
+            dt = datetime.fromisoformat(clean_dt)
+        except ValueError:
+            return None
+    
+    # If it's a datetime object (or now is one)
+    if isinstance(dt, datetime):
+        if dt.tzinfo is not None:
+            # Convert to UTC first, then make naive
+            return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+# Auth Helpers
+def get_password_hash(password):
+    return pwd_context.hash(password)
+
+def verify_password(plain_password, hashed_password):
+    return pwd_context.verify(plain_password, hashed_password)
+
+def create_access_token(data: dict):
+    to_encode = data.copy()
+    expire = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    to_encode.update({"exp": expire})
+    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    return encoded_jwt
+
+async def get_project_with_shares(project: Project, session: AsyncSession):
+    # Get Shares
+    share_stmt = select(PartnerShare).where(PartnerShare.project_id == project.id)
+    share_res = await session.execute(share_stmt)
+    shares = share_res.scalars().all()
+    
+    # Get Scopes
+    scope_stmt = select(ProjectScope).where(ProjectScope.project_id == project.id)
+    scope_res = await session.execute(scope_stmt)
+    scopes = scope_res.scalars().all()
+    
+    # Get Additional Works
+    add_work_stmt = select(ProjectAdditionalWork).where(ProjectAdditionalWork.project_id == project.id)
+    add_work_res = await session.execute(add_work_stmt)
+    additional_works = add_work_res.scalars().all()
+    total_additional = sum(float(w.amount or 0) for w in additional_works)
+
+    # Get Discounts
+    discount_stmt = select(ProjectDiscount).where(ProjectDiscount.project_id == project.id)
+    discount_res = await session.execute(discount_stmt)
+    discounts = discount_res.scalars().all()
+    total_discount = sum(float(d.amount or 0) for d in discounts)
+    
+    project_dict = project.model_dump()
+    project_dict["partner_shares"] = [s.model_dump() for s in shares]
+    project_dict["scopes"] = [s.model_dump() for s in scopes]
+    project_dict["original_contract_amount"] = project.contract_amount
+    project_dict["contract_amount"] = (float(project.contract_amount or 0) + total_additional - total_discount) if project.contract_amount is not None else (total_additional - total_discount)
+    return project_dict
+
+# Project Routes
+@api_router.post("/projects")
+async def create_project(input: ProjectCreate, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    project_data = input.model_dump(exclude={"partner_shares", "scopes"})
+    
+    project_data["start_date"] = normalize_dt(project_data.get("start_date"))
+    project_data["end_date"] = normalize_dt(project_data.get("end_date"))
+            
+    project_obj = Project(**project_data)
+    session.add(project_obj)
+    await session.flush()
+    
+    for share in input.partner_shares:
+        session.add(PartnerShare(project_id=project_obj.id, staff_id=share.staff_id, share_percentage=share.share_percentage))
+        
+    for scope in input.scopes:
+        session.add(ProjectScope(project_id=project_obj.id, name=scope.name, contract_amount=scope.contract_amount))
+        
+    await session.commit()
+    await session.refresh(project_obj)
+    return await get_project_with_shares(project_obj, session)
+
+@api_router.get("/projects")
+async def get_projects(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(Project).order_by(Project.created_at.desc())
+    result = await session.execute(statement)
+    projects = result.scalars().all()
+    return [await get_project_with_shares(p, session) for p in projects]
+
+@api_router.get("/projects/{project_id}")
+async def get_project(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(Project).where(Project.id == project_id)
+    result = await session.execute(statement)
+    project = result.scalar_one_or_none()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return await get_project_with_shares(project, session)
+
+@api_router.put("/projects/{project_id}")
+async def update_project(project_id: str, input: ProjectUpdate, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    project = await session.get(Project, project_id)
+    if not project: raise HTTPException(status_code=404, detail="Project not found")
+    
+    update_data = input.model_dump(exclude_unset=True, exclude={"partner_shares", "scopes"})
+    for key, value in update_data.items():
+        if key in ["start_date", "end_date"]: value = normalize_dt(value)
+        setattr(project, key, value)
+    
+    if input.partner_shares is not None:
+        await session.execute(text(f"DELETE FROM partnershare WHERE project_id = '{project_id}'"))
+        for share in input.partner_shares:
+            session.add(PartnerShare(project_id=project_id, staff_id=share.staff_id, share_percentage=share.share_percentage))
+
+    if input.scopes is not None:
+        await session.execute(text(f"DELETE FROM projectscope WHERE project_id = '{project_id}'"))
+        for scope in input.scopes:
+            session.add(ProjectScope(project_id=project_id, name=scope.name, contract_amount=scope.contract_amount))
+            
+    await session.commit()
+    await session.refresh(project)
+    return await get_project_with_shares(project, session)
+
+@api_router.post("/projects/bulk-delete")
+async def bulk_delete_projects(input: dict, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    ids = input.get("ids", [])
+    if not ids: return {"message": "No IDs"}
+    for pid in ids:
+        await session.execute(text(f"DELETE FROM partnershare WHERE project_id = '{pid}'"))
+        await session.execute(text(f"DELETE FROM customerpayment WHERE project_id = '{pid}'"))
+        await session.execute(text(f"DELETE FROM vendorpayment WHERE project_id = '{pid}'"))
+        await session.execute(text(f"DELETE FROM generalexpense WHERE project_id = '{pid}'"))
+        await session.execute(text(f"DELETE FROM stafftransaction WHERE project_id = '{pid}'"))
+        await session.execute(text(f"DELETE FROM projectadditionalwork WHERE project_id = '{pid}'"))
+        await session.execute(text(f"DELETE FROM project WHERE id = '{pid}'"))
+    await session.commit()
+    return {"message": f"Deleted {len(ids)} projects"}
+
+@api_router.delete("/projects/{project_id}")
+async def delete_project(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(Project).where(Project.id == project_id)
+    result = await session.execute(statement)
+    project = result.scalar_one_or_none()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    
+    # Cascade Delete related records
+    await session.execute(text(f"DELETE FROM partnershare WHERE project_id = '{project_id}'"))
+    await session.execute(text(f"DELETE FROM projectscope WHERE project_id = '{project_id}'"))
+    await session.execute(text(f"DELETE FROM customerpayment WHERE project_id = '{project_id}'"))
+    await session.execute(text(f"DELETE FROM vendorpayment WHERE project_id = '{project_id}'"))
+    await session.execute(text(f"DELETE FROM vendorcontract WHERE project_id = '{project_id}'"))
+    await session.execute(text(f"DELETE FROM looseexpense WHERE project_id = '{project_id}'"))
+    await session.execute(text(f"DELETE FROM loosepurchase WHERE project_id = '{project_id}'"))
+    await session.execute(text(f"DELETE FROM projectadditionalwork WHERE project_id = '{project_id}'"))
+    # 4. Staff Transactions
+    await session.execute(text(f"DELETE FROM stafftransaction WHERE project_id = '{project_id}'"))
+    
+    await session.delete(project)
+    await session.commit()
+    return {"message": "Project deleted successfully"}
+
+# Project Additional Work Routes
+@api_router.post("/additional-work")
+async def create_additional_work(input: ProjectAdditionalWork, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    input.date = normalize_dt(input.date)
+    session.add(input)
+    await session.commit()
+    await session.refresh(input)
+    return input
+
+@api_router.get("/additional-work")
+async def get_additional_works(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(ProjectAdditionalWork).order_by(ProjectAdditionalWork.date.desc())
+    if project_id:
+        statement = statement.where(ProjectAdditionalWork.project_id == project_id)
+    result = await session.execute(statement)
+    return result.scalars().all()
+
+@api_router.put("/additional-work/{work_id}")
+async def update_additional_work(work_id: str, input: ProjectAdditionalWork, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(ProjectAdditionalWork).where(ProjectAdditionalWork.id == work_id)
+    result = await session.execute(statement)
+    work = result.scalar_one_or_none()
+    if not work:
+        raise HTTPException(status_code=404, detail="Additional work item not found")
+    
+    update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    for key, value in update_data.items():
+        if key == "date":
+            value = normalize_dt(value)
+        setattr(work, key, value)
+    
+    await session.commit()
+    await session.refresh(work)
+    return work
+
+@api_router.delete("/additional-work/{work_id}")
+async def delete_additional_work(work_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(ProjectAdditionalWork).where(ProjectAdditionalWork.id == work_id)
+    result = await session.execute(statement)
+    work = result.scalar_one_or_none()
+    if not work:
+        raise HTTPException(status_code=404, detail="Additional work item not found")
+    await session.delete(work)
+    await session.commit()
+    return {"message": "Additional work item deleted successfully"}
+
+# Project Discount Routes
+@api_router.post("/discounts")
+async def create_discount(input: ProjectDiscount, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    input.date = normalize_dt(input.date)
+    session.add(input)
+    await session.commit()
+    await session.refresh(input)
+    return input
+
+@api_router.get("/discounts")
+async def get_discounts(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(ProjectDiscount).order_by(ProjectDiscount.date.desc())
+    if project_id:
+        statement = statement.where(ProjectDiscount.project_id == project_id)
+    result = await session.execute(statement)
+    return result.scalars().all()
+
+@api_router.put("/discounts/{discount_id}")
+async def update_discount(discount_id: str, input: ProjectDiscount, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(ProjectDiscount).where(ProjectDiscount.id == discount_id)
+    result = await session.execute(statement)
+    discount = result.scalar_one_or_none()
+    if not discount:
+        raise HTTPException(status_code=404, detail="Discount item not found")
+    
+    update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    for key, value in update_data.items():
+        if key == "date":
+            value = normalize_dt(value)
+        setattr(discount, key, value)
+    
+    await session.commit()
+    await session.refresh(discount)
+    return discount
+
+@api_router.delete("/discounts/{discount_id}")
+async def delete_discount(discount_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(ProjectDiscount).where(ProjectDiscount.id == discount_id)
+    result = await session.execute(statement)
+    discount = result.scalar_one_or_none()
+    if not discount:
+        raise HTTPException(status_code=404, detail="Discount item not found")
+    await session.delete(discount)
+    await session.commit()
+    return {"message": "Discount item deleted successfully"}
+
+# Vendor Routes
+@api_router.post("/vendors")
+async def create_vendor(input: Vendor, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    session.add(input)
+    await session.commit()
+    await session.refresh(input)
+    return input
+
+@api_router.get("/vendors")
+async def get_vendors(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(Vendor)
+    result = await session.execute(statement)
+    return result.scalars().all()
+
+@api_router.get("/vendors/{vendor_id}")
+async def get_vendor(vendor_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(Vendor).where(Vendor.id == vendor_id)
+    result = await session.execute(statement)
+    vendor = result.scalar_one_or_none()
+    if not vendor:
+        raise HTTPException(status_code=404, detail="Vendor not found")
+    return vendor
+
+@api_router.put("/vendors/{vendor_id}")
+async def update_vendor(vendor_id: str, input: Vendor, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(Vendor).where(Vendor.id == vendor_id)
+    result = await session.execute(statement)
+    vendor = result.scalar_one_or_none()
+    if not vendor:
+        raise HTTPException(status_code=404, detail="Vendor not found")
+    
+    update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    for key, value in update_data.items():
+        setattr(vendor, key, value)
+    
+    await session.commit()
+    await session.refresh(vendor)
+    return vendor
+
+@api_router.post("/vendors/bulk-delete")
+async def bulk_delete_vendors(input: dict, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    ids = input.get("ids", [])
+    if not ids: return {"message": "No IDs"}
+    await session.execute(text(f"DELETE FROM vendor WHERE id IN ({','.join([f"'{i}'" for i in ids])})"))
+    await session.commit()
+    return {"message": f"Deleted {len(ids)} vendors"}
+
+@api_router.delete("/vendors/{vendor_id}")
+async def delete_vendor(vendor_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(Vendor).where(Vendor.id == vendor_id)
+    result = await session.execute(statement)
+    vendor = result.scalar_one_or_none()
+    if not vendor:
+        raise HTTPException(status_code=404, detail="Vendor not found")
+    await session.delete(vendor)
+    await session.commit()
+    return {"message": "Vendor deleted successfully"}
+
+# Vendor Payments
+@api_router.post("/vendor-payments")
+async def create_vendor_payment(input: VendorPayment, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    input.payment_date = normalize_dt(input.payment_date)
+    session.add(input)
+    await session.commit()
+    await session.refresh(input)
+    return input
+
+@api_router.get("/vendor-payments")
+async def get_vendor_payments(project_id: Optional[str] = None, vendor_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(VendorPayment).order_by(VendorPayment.payment_date.desc())
+    if project_id: statement = statement.where(VendorPayment.project_id == project_id)
+    if vendor_id: statement = statement.where(VendorPayment.vendor_id == vendor_id)
+    result = await session.execute(statement)
+    return result.scalars().all()
+
+@api_router.put("/vendor-payments/{payment_id}")
+async def update_vendor_payment(payment_id: str, input: VendorPayment, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(VendorPayment).where(VendorPayment.id == payment_id)
+    result = await session.execute(statement)
+    payment = result.scalar_one_or_none()
+    if not payment:
+        raise HTTPException(status_code=404, detail="Payment not found")
+    
+    update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    for key, value in update_data.items():
+        if key == "payment_date":
+            value = normalize_dt(value)
+        setattr(payment, key, value)
+    
+    await session.commit()
+    await session.refresh(payment)
+    return payment
+
+@api_router.delete("/vendor-payments/{payment_id}")
+async def delete_vendor_payment(payment_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(VendorPayment).where(VendorPayment.id == payment_id)
+    result = await session.execute(statement)
+    payment = result.scalar_one_or_none()
+    if not payment:
+        raise HTTPException(status_code=404, detail="Payment not found")
+    await session.delete(payment)
+    await session.commit()
+    return {"message": "Payment deleted successfully"}
+
+# Customer Payments
+@api_router.post("/customer-payments")
+async def create_customer_payment(input: CustomerPayment, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    input.payment_date = normalize_dt(input.payment_date)
+    session.add(input)
+    await session.commit()
+    await session.refresh(input)
+    return input
+
+@api_router.get("/customer-payments")
+async def get_customer_payments(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(CustomerPayment).order_by(CustomerPayment.payment_date.desc())
+    if project_id: statement = statement.where(CustomerPayment.project_id == project_id)
+    result = await session.execute(statement)
+    return result.scalars().all()
+
+@api_router.put("/customer-payments/{payment_id}")
+async def update_customer_payment(payment_id: str, input: CustomerPayment, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(CustomerPayment).where(CustomerPayment.id == payment_id)
+    result = await session.execute(statement)
+    payment = result.scalar_one_or_none()
+    if not payment:
+        raise HTTPException(status_code=404, detail="Payment not found")
+    
+    update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    for key, value in update_data.items():
+        if key == "payment_date":
+            value = normalize_dt(value)
+        setattr(payment, key, value)
+    
+    await session.commit()
+    await session.refresh(payment)
+    return payment
+
+@api_router.delete("/customer-payments/{payment_id}")
+async def delete_customer_payment(payment_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(CustomerPayment).where(CustomerPayment.id == payment_id)
+    result = await session.execute(statement)
+    payment = result.scalar_one_or_none()
+    if not payment:
+        raise HTTPException(status_code=404, detail="Payment not found")
+    await session.delete(payment)
+    await session.commit()
+    return {"message": "Payment deleted successfully"}
+
+# General Expenses
+@api_router.post("/general-expenses")
+async def create_general_expense(input: GeneralExpense, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    input.date = normalize_dt(input.date)
+    if not input.added_by:
+        input.added_by = current_user.full_name or current_user.username
+    session.add(input)
+    await session.commit()
+    await session.refresh(input)
+    return input
+
+@api_router.get("/general-expenses")
+async def get_general_expenses(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(GeneralExpense).order_by(GeneralExpense.date.desc())
+    result = await session.execute(statement)
+    return result.scalars().all()
+
+@api_router.put("/general-expenses/{expense_id}")
+async def update_general_expense(expense_id: str, input: GeneralExpense, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(GeneralExpense).where(GeneralExpense.id == expense_id)
+    result = await session.execute(statement)
+    expense = result.scalar_one_or_none()
+    if not expense:
+        raise HTTPException(status_code=404, detail="Expense not found")
+    
+    update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    for key, value in update_data.items():
+        if key == "date":
+            value = normalize_dt(value)
+        setattr(expense, key, value)
+    
+    await session.commit()
+    await session.refresh(expense)
+    return expense
+
+@api_router.delete("/general-expenses/{expense_id}")
+async def delete_general_expense(expense_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(GeneralExpense).where(GeneralExpense.id == expense_id)
+    result = await session.execute(statement)
+    expense = result.scalar_one_or_none()
+    if not expense:
+        raise HTTPException(status_code=404, detail="Expense not found")
+    await session.delete(expense)
+    await session.commit()
+    return {"message": "Expense deleted successfully"}
+
+@api_router.post("/general-expenses/bulk-delete")
+async def bulk_delete_general_expenses(expense_ids: List[str], session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    from sqlalchemy import delete
+    statement = delete(GeneralExpense).where(GeneralExpense.id.in_(expense_ids))
+    await session.execute(statement)
+    await session.commit()
+    return {"message": f"Successfully deleted {len(expense_ids)} expenses"}
+
+# Procurement Feed (Loose Purchases)
+@api_router.post("/purchases")
+async def create_purchase(input: LoosePurchase, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    input.date = normalize_dt(input.date)
+    if not input.added_by:
+        input.added_by = current_user.username
+    session.add(input)
+    await session.commit()
+    await session.refresh(input)
+    return input
+
+@api_router.get("/purchases")
+async def get_purchases(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(LoosePurchase).order_by(LoosePurchase.date.desc())
+    if project_id:
+        statement = statement.where(LoosePurchase.project_id == project_id)
+    result = await session.execute(statement)
+    return result.scalars().all()
+
+@api_router.put("/purchases/{purchase_id}")
+async def update_purchase(purchase_id: str, input: LoosePurchase, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(LoosePurchase).where(LoosePurchase.id == purchase_id)
+    result = await session.execute(statement)
+    purchase = result.scalar_one_or_none()
+    if not purchase:
+        raise HTTPException(status_code=404, detail="Purchase not found")
+    
+    update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    for key, value in update_data.items():
+        if key == "date":
+            value = normalize_dt(value)
+        setattr(purchase, key, value)
+    
+    await session.commit()
+    await session.refresh(purchase)
+    return purchase
+
+@api_router.delete("/purchases/{purchase_id}")
+async def delete_purchase(purchase_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(LoosePurchase).where(LoosePurchase.id == purchase_id)
+    result = await session.execute(statement)
+    purchase = result.scalar_one_or_none()
+    if not purchase:
+        raise HTTPException(status_code=404, detail="Purchase not found")
+    await session.delete(purchase)
+    await session.commit()
+    return {"message": "Purchase deleted successfully"}
+
+@api_router.post("/upload")
+async def upload_file(file: UploadFile = File(...), current_user: User = Depends(get_current_user)):
+    file_extension = Path(file.filename).suffix
+    new_filename = f"{uuid.uuid4()}{file_extension}"
+    file_path = UPLOAD_DIR / new_filename
+    
+    with file_path.open("wb") as buffer:
+        shutil.copyfileobj(file.file, buffer)
+    
+    return {"url": f"/uploads/{new_filename}", "filename": new_filename}
+
+# Loose Expenses (Misc Project Expenses)
+@api_router.post("/loose-expenses")
+async def create_loose_expense(input: LooseExpense, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    input.date = normalize_dt(input.date)
+    if not input.added_by:
+        input.added_by = current_user.full_name or current_user.username
+    session.add(input)
+    await session.commit()
+    await session.refresh(input)
+    return input
+
+@api_router.get("/loose-expenses")
+async def get_loose_expenses(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(LooseExpense).order_by(LooseExpense.date.desc())
+    if project_id:
+        statement = statement.where(LooseExpense.project_id == project_id)
+    result = await session.execute(statement)
+    return result.scalars().all()
+
+@api_router.put("/loose-expenses/{expense_id}")
+async def update_loose_expense(expense_id: str, input: LooseExpense, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(LooseExpense).where(LooseExpense.id == expense_id)
+    result = await session.execute(statement)
+    expense = result.scalar_one_or_none()
+    if not expense:
+        raise HTTPException(status_code=404, detail="Expense not found")
+    
+    update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    for key, value in update_data.items():
+        if key == "date":
+            value = normalize_dt(value)
+        setattr(expense, key, value)
+    
+    await session.commit()
+    await session.refresh(expense)
+    return expense
+
+@api_router.delete("/loose-expenses/{expense_id}")
+async def delete_loose_expense(expense_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(LooseExpense).where(LooseExpense.id == expense_id)
+    result = await session.execute(statement)
+    expense = result.scalar_one_or_none()
+    if not expense:
+        raise HTTPException(status_code=404, detail="Expense not found")
+    await session.delete(expense)
+    await session.commit()
+    return {"message": "Expense deleted successfully"}
+
+# Service Expenses
+@api_router.post("/service-expenses")
+async def create_service_expense(input: ServiceExpense, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    input.date = normalize_dt(input.date)
+    if not input.added_by:
+        input.added_by = current_user.full_name or current_user.username
+    session.add(input)
+    await session.commit()
+    await session.refresh(input)
+    return input
+
+@api_router.get("/service-expenses")
+async def get_service_expenses(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(ServiceExpense).order_by(ServiceExpense.date.desc())
+    result = await session.execute(statement)
+    return result.scalars().all()
+
+@api_router.put("/service-expenses/{expense_id}")
+async def update_service_expense(expense_id: str, input: ServiceExpense, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(ServiceExpense).where(ServiceExpense.id == expense_id)
+    result = await session.execute(statement)
+    expense = result.scalar_one_or_none()
+    if not expense:
+        raise HTTPException(status_code=404, detail="Expense not found")
+    
+    update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    for key, value in update_data.items():
+        if key == "date":
+            value = normalize_dt(value)
+        setattr(expense, key, value)
+    
+    await session.commit()
+    await session.refresh(expense)
+    return expense
+
+@api_router.delete("/service-expenses/{expense_id}")
+async def delete_service_expense(expense_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(ServiceExpense).where(ServiceExpense.id == expense_id)
+    result = await session.execute(statement)
+    expense = result.scalar_one_or_none()
+    if not expense:
+        raise HTTPException(status_code=404, detail="Expense not found")
+    await session.delete(expense)
+    await session.commit()
+    return {"message": "Expense deleted successfully"}
+
+# Staff Routes
+@api_router.post("/staff")
+async def create_staff(input: Staff, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    input.join_date = normalize_dt(input.join_date)
+    session.add(input)
+    await session.commit()
+    await session.refresh(input)
+    return input
+
+@api_router.get("/staff")
+async def get_staff_list(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(Staff)
+    result = await session.execute(statement)
+    return result.scalars().all()
+
+@api_router.get("/staff/{staff_id}")
+async def get_staff(staff_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(Staff).where(Staff.id == staff_id)
+    result = await session.execute(statement)
+    staff = result.scalar_one_or_none()
+    if not staff: raise HTTPException(status_code=404, detail="Staff not found")
+    return staff
+
+@api_router.put("/staff/{staff_id}")
+async def update_staff(staff_id: str, input: Staff, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(Staff).where(Staff.id == staff_id)
+    result = await session.execute(statement)
+    staff = result.scalar_one_or_none()
+    if not staff:
+        raise HTTPException(status_code=404, detail="Staff not found")
+    
+    update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    for key, value in update_data.items():
+        if key == "join_date":
+            value = normalize_dt(value)
+        setattr(staff, key, value)
+    
+    await session.commit()
+    await session.refresh(staff)
+    return staff
+
+@api_router.post("/staff/bulk-delete")
+async def bulk_delete_staff(input: dict, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    ids = input.get("ids", [])
+    if not ids: return {"message": "No IDs"}
+    await session.execute(text(f"DELETE FROM stafftransaction WHERE staff_id IN ({','.join([f"'{i}'" for i in ids])})"))
+    await session.execute(text(f"DELETE FROM staff WHERE id IN ({','.join([f"'{i}'" for i in ids])})"))
+    await session.commit()
+    return {"message": f"Deleted {len(ids)} staff"}
+
+@api_router.delete("/staff/{staff_id}")
+async def delete_staff(staff_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(Staff).where(Staff.id == staff_id)
+    result = await session.execute(statement)
+    staff = result.scalar_one_or_none()
+    if not staff:
+        raise HTTPException(status_code=404, detail="Staff not found")
+    
+    # Cascade Delete related records
+    # 1. Partner Shares
+    await session.execute(text(f"DELETE FROM partnershare WHERE staff_id = '{staff_id}'"))
+    # 2. Transactions
+    await session.execute(text(f"DELETE FROM stafftransaction WHERE staff_id = '{staff_id}'"))
+    # 3. Loans linked to staff? (PersonalLoan doesn't have staff_id by default, it uses person_name string usually)
+    # But if there are any other links, we clean them here.
+    
+    await session.delete(staff)
+    await session.commit()
+    return {"message": "Staff deleted successfully"}
+
+# Staff Transactions
+@api_router.post("/staff-transactions")
+async def create_staff_transaction(input: StaffTransaction, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    input.transaction_date = normalize_dt(input.transaction_date)
+    session.add(input)
+    await session.commit()
+    await session.refresh(input)
+    return input
+
+@api_router.get("/staff-transactions")
+async def get_staff_transactions(staff_id: Optional[str] = None, project_id: Optional[str] = None, ledger_type: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(StaffTransaction).order_by(StaffTransaction.transaction_date.desc())
+    if staff_id: statement = statement.where(StaffTransaction.staff_id == staff_id)
+    if project_id: statement = statement.where(StaffTransaction.project_id == project_id)
+    if ledger_type: statement = statement.where(StaffTransaction.ledger_type == ledger_type)
+    result = await session.execute(statement)
+    return result.scalars().all()
+
+@api_router.put("/staff-transactions/{tx_id}")
+async def update_staff_transaction(tx_id: str, input: StaffTransaction, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(StaffTransaction).where(StaffTransaction.id == tx_id)
+    result = await session.execute(statement)
+    tx = result.scalar_one_or_none()
+    if not tx:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+    
+    update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    for key, value in update_data.items():
+        if key == "transaction_date":
+            value = normalize_dt(value)
+        setattr(tx, key, value)
+    
+    await session.commit()
+    await session.refresh(tx)
+    return tx
+
+@api_router.delete("/staff-transactions/{tx_id}")
+async def delete_staff_transaction(tx_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(StaffTransaction).where(StaffTransaction.id == tx_id)
+    result = await session.execute(statement)
+    tx = result.scalar_one_or_none()
+    if not tx:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+    await session.delete(tx)
+    await session.commit()
+    return {"message": "Transaction deleted successfully"}
+
+@api_router.post("/staff-transactions/bulk-delete")
+async def bulk_delete_staff_transactions(tx_ids: List[str], session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    from sqlalchemy import delete
+    statement = delete(StaffTransaction).where(StaffTransaction.id.in_(tx_ids))
+    await session.execute(statement)
+    await session.commit()
+    return {"message": f"Successfully deleted {len(tx_ids)} transactions"}
+
+@api_router.get("/staff/{staff_id}/ledger")
+async def get_staff_ledger(staff_id: str, ledger_type: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    # Get transactions for this staff (Focus on Advance/Expense/Settlement)
+    stmt = select(StaffTransaction).where(StaffTransaction.staff_id == staff_id)
+    if ledger_type:
+        stmt = stmt.where(StaffTransaction.ledger_type == ledger_type)
+    stmt = stmt.order_by(StaffTransaction.transaction_date)
+    result = await session.execute(stmt)
+    transactions = result.scalars().all()
+    
+    ledger = []
+    balance = 0.0
+    total_advance = 0.0
+    total_expense = 0.0
+    total_settlement = 0.0
+    total_salary = 0.0
+    total_profit_share = 0.0
+
+    for tx in transactions:
+        received = 0.0
+        spent = 0.0
+        
+        if tx.transaction_type == StaffTransactionType.ADVANCE:
+            received = tx.amount
+            balance += received
+            total_advance += tx.amount
+        elif tx.transaction_type == StaffTransactionType.EXPENSE:
+            spent = tx.amount
+            balance -= spent
+            total_expense += tx.amount
+        elif tx.transaction_type == StaffTransactionType.SETTLEMENT:
+            spent = tx.amount
+            balance -= spent
+            total_settlement += tx.amount
+        elif tx.transaction_type == StaffTransactionType.SALARY:
+            received = tx.amount
+            balance += received
+            total_salary += tx.amount
+        elif tx.transaction_type == StaffTransactionType.PROFIT_SHARE:
+            received = tx.amount
+            balance += received
+            total_profit_share += tx.amount
+            
+        ledger.append({
+            **tx.model_dump(),
+            "received": received,
+            "spent": spent,
+            "balance": balance
+        })
+    
+    return {
+        "staff_id": staff_id,
+        "transactions": ledger[::-1],
+        "current_balance": balance,
+        "total_advance": total_advance,
+        "total_expense": total_expense,
+        "total_settlement": total_settlement,
+        "total_salary": total_salary,
+        "total_profit_share": total_profit_share
+    }
+
+@api_router.get("/ledger/{ledger_type}")
+async def get_global_ledger(ledger_type: str, person_name: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    # Get only independent transactions for this ledger type
+    stmt = select(StaffTransaction).where(
+        StaffTransaction.ledger_type == ledger_type,
+        StaffTransaction.staff_id == None
+    ).order_by(StaffTransaction.transaction_date)
+    
+    if person_name:
+        stmt = stmt.where(StaffTransaction.person_name == person_name)
+
+    result = await session.execute(stmt)
+    transactions = result.scalars().all()
+    
+    ledger = []
+    balance = 0.0
+    for tx in transactions:
+        received = 0.0
+        spent = 0.0
+        
+        if tx.transaction_type == StaffTransactionType.ADVANCE:
+            received = tx.amount
+            balance += received
+        elif tx.transaction_type in [StaffTransactionType.EXPENSE, StaffTransactionType.SETTLEMENT]:
+            spent = tx.amount
+            balance -= spent
+        else:
+            received = tx.amount
+            balance += received
+            
+        display_name = tx.person_name or "Manual Entry"
+            
+        ledger.append({
+            **tx.model_dump(),
+            "display_name": display_name,
+            "received": received,
+            "spent": spent,
+            "balance": balance
+        })
+    
+    return {
+        "ledger_type": ledger_type,
+        "person_name": person_name,
+        "transactions": ledger[::-1],
+        "current_balance": balance
+    }
+
+@api_router.get("/ledger-persons/{ledger_type}")
+async def get_ledger_persons(ledger_type: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    # 1. Get all names from PersonMaster for this ledger
+    stmt = select(PersonMaster).where(PersonMaster.ledger_type == ledger_type)
+    res = await session.execute(stmt)
+    persons = res.scalars().all()
+    
+    # 2. Also get unique person_names from transactions that might not be in master yet
+    tx_names_stmt = select(StaffTransaction.person_name).where(
+        StaffTransaction.ledger_type == ledger_type,
+        StaffTransaction.staff_id == None,
+        StaffTransaction.person_name != None
+    ).distinct()
+    tx_names_res = await session.execute(tx_names_stmt)
+    tx_names = tx_names_res.scalars().all()
+    
+    master_names = {p.name for p in persons}
+    all_names = list(master_names.union(set(tx_names)))
+    
+    # 3. For each name, calculate balance from StaffTransaction
+    person_list = []
+    for name in all_names:
+        calc_stmt = select(StaffTransaction).where(
+            StaffTransaction.ledger_type == ledger_type,
+            StaffTransaction.person_name == name
+        )
+        calc_res = await session.execute(calc_stmt)
+        txs = calc_res.scalars().all()
+        
+        balance = 0.0
+        for t in txs:
+            if t.transaction_type in [StaffTransactionType.ADVANCE, StaffTransactionType.SALARY, StaffTransactionType.PROFIT_SHARE]:
+                balance += t.amount
+            elif t.transaction_type in [StaffTransactionType.EXPENSE, StaffTransactionType.SETTLEMENT]:
+                balance -= t.amount
+        
+        person_list.append({
+            "id": name, # Use name as ID for filtering if not in master
+            "name": name,
+            "balance": balance
+        })
+        
+    return sorted(person_list, key=lambda x: x['name'])
+
+@api_router.get("/person-master")
+async def get_person_master(ledger_type: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    stmt = select(PersonMaster)
+    if ledger_type:
+        stmt = stmt.where(PersonMaster.ledger_type == ledger_type)
+    result = await session.execute(stmt)
+    return result.scalars().all()
+
+@api_router.post("/person-master")
+async def create_person_master(input: PersonMaster, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    session.add(input)
+    await session.commit()
+    await session.refresh(input)
+    return input
+
+@api_router.delete("/person-master/{p_id}")
+async def delete_person_master(p_id: str, session: AsyncSession = Depends(get_session), admin_user: User = Depends(get_admin_user)):
+    p = await session.get(PersonMaster, p_id)
+    if not p: raise HTTPException(status_code=404, detail="Person not found")
+    await session.delete(p)
+    await session.commit()
+    return {"message": "Person deleted"}
+
+# Personal Loans
+@api_router.post("/personal-loans")
+async def create_loan(input: PersonalLoan, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    input.given_date = normalize_dt(input.given_date)
+    input.expected_return_date = normalize_dt(input.expected_return_date)
+    session.add(input)
+    await session.commit()
+    await session.refresh(input)
+    return input
+
+@api_router.get("/personal-loans")
+async def get_loans(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(PersonalLoan).order_by(PersonalLoan.given_date.desc())
+    result = await session.execute(statement)
+    loans = result.scalars().all()
+    
+    # Enrich with repayment data
+    enriched_loans = []
+    for loan in loans:
+        rep_stmt = select(LoanRepayment).where(LoanRepayment.loan_id == loan.id)
+        rep_res = await session.execute(rep_stmt)
+        repayments = rep_res.scalars().all()
+        
+        total_repaid = sum(float(r.amount or 0) for r in repayments if r.type == LoanTransactionType.RETURNED or str(r.type) == "RETURNED")
+        extra_given = sum(float(r.amount or 0) for r in repayments if r.type == LoanTransactionType.GIVEN or str(r.type) == "GIVEN")
+        total_given = float(loan.amount or 0) + extra_given
+        
+        loan_dict = loan.model_dump()
+        loan_dict["total_given"] = total_given
+        loan_dict["total_repaid"] = total_repaid
+        loan_dict["outstanding"] = max(0, total_given - total_repaid)
+        enriched_loans.append(loan_dict)
+        
+    return jsonable_encoder(enriched_loans)
+
+@api_router.put("/personal-loans/{loan_id}")
+async def update_loan(loan_id: str, input: PersonalLoan, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(PersonalLoan).where(PersonalLoan.id == loan_id)
+    result = await session.execute(statement)
+    loan = result.scalar_one_or_none()
+    if not loan:
+        raise HTTPException(status_code=404, detail="Loan not found")
+    
+    update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    for key, value in update_data.items():
+        if key in ["given_date", "expected_return_date"]:
+            value = normalize_dt(value)
+        setattr(loan, key, value)
+    
+    await session.commit()
+    await session.refresh(loan)
+    return loan
+
+@api_router.post("/personal-loans/bulk-delete")
+async def bulk_delete_loans(input: dict, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    ids = input.get("ids", [])
+    if not ids:
+        return {"message": "No IDs provided"}
+    
+    # Delete repayments first
+    await session.execute(text(f"DELETE FROM loanrepayment WHERE loan_id IN ({','.join([f"'{i}'" for i in ids])})"))
+    
+    # Delete loans
+    await session.execute(text(f"DELETE FROM personalloan WHERE id IN ({','.join([f"'{i}'" for i in ids])})"))
+    
+    await session.commit()
+    return {"message": f"Successfully deleted {len(ids)} records"}
+
+@api_router.delete("/personal-loans/{loan_id}")
+async def delete_loan(loan_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(PersonalLoan).where(PersonalLoan.id == loan_id)
+    result = await session.execute(statement)
+    loan = result.scalar_one_or_none()
+    if not loan:
+        raise HTTPException(status_code=404, detail="Loan not found")
+    
+    # Cascade delete repayments
+    await session.execute(text(f"DELETE FROM loanrepayment WHERE loan_id = '{loan_id}'"))
+    
+    await session.delete(loan)
+    await session.commit()
+    return {"message": "Loan deleted successfully"}
+
+@api_router.get("/personal-loans/analytics/summary")
+async def get_loan_analytics(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    loans_stmt = select(PersonalLoan)
+    loans_res = await session.execute(loans_stmt)
+    loans = loans_res.scalars().all()
+    
+    total_initial_given = sum(float(l.amount or 0) for l in loans)
+    
+    # Repayments & Extra Given
+    rep_stmt = select(LoanRepayment)
+    rep_res = await session.execute(rep_stmt)
+    repayments = rep_res.scalars().all()
+    
+    total_extra_given = sum(float(r.amount or 0) for r in repayments if r.type == LoanTransactionType.GIVEN or str(r.type) == "GIVEN")
+    total_returned = sum(float(r.amount or 0) for r in repayments if r.type == LoanTransactionType.RETURNED or str(r.type) == "RETURNED")
+    
+    total_given = total_initial_given + total_extra_given
+    
+    return jsonable_encoder({
+        "total_given": total_given,
+        "total_returned": total_returned,
+        "balance_due": max(0, total_given - total_returned),
+        "entries_count": len(loans),
+        "paid_entries": len([l for l in loans if l.status == LoanStatus.PAID])
+    })
+
+@api_router.get("/personal-loans/{loan_id}/details")
+async def get_loan_details(loan_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(PersonalLoan).where(PersonalLoan.id == loan_id)
+    result = await session.execute(statement)
+    loan = result.scalar_one_or_none()
+    if not loan:
+        raise HTTPException(status_code=404, detail="Loan not found")
+    
+    rep_stmt = select(LoanRepayment).where(LoanRepayment.loan_id == loan_id).order_by(LoanRepayment.repayment_date.asc())
+    rep_res = await session.execute(rep_stmt)
+    repayments = rep_res.scalars().all()
+    
+    total_repaid = sum(float(r.amount or 0) for r in repayments if r.type == LoanTransactionType.RETURNED or str(r.type) == "RETURNED")
+    extra_given = sum(float(r.amount or 0) for r in repayments if r.type == LoanTransactionType.GIVEN or str(r.type) == "GIVEN")
+    total_given = float(loan.amount or 0) + extra_given
+    outstanding = max(0, total_given - total_repaid)
+    
+    return jsonable_encoder({
+        "loan": loan.model_dump(),
+        "repayments": [r.model_dump() for r in repayments],
+        "total_given": total_given,
+        "total_repaid": total_repaid,
+        "outstanding": outstanding
+    })
+
+@api_router.delete("/loan-repayments/{repayment_id}")
+async def delete_loan_repayment(repayment_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(LoanRepayment).where(LoanRepayment.id == repayment_id)
+    result = await session.execute(statement)
+    repayment = result.scalar_one_or_none()
+    if not repayment:
+        raise HTTPException(status_code=404, detail="Repayment not found")
+    
+    await session.delete(repayment)
+    await session.commit()
+    return {"message": "Repayment deleted successfully"}
+
+@api_router.post("/loan-repayments")
+async def create_loan_repayment(input: LoanRepayment, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    # Auto-populate person_name from the associated loan
+    loan_stmt = select(PersonalLoan).where(PersonalLoan.id == input.loan_id)
+    loan_res = await session.execute(loan_stmt)
+    loan = loan_res.scalar_one_or_none()
+    if loan:
+        input.person_name = loan.person_name
+        
+    input.repayment_date = normalize_dt(input.repayment_date)
+    session.add(input)
+    await session.commit()
+    await session.refresh(input)
+    return input
+
+# Analytics: Project Profit Distribution
+
+# Analytics: Project Profit Distribution
+@api_router.get("/analytics/project/{project_id}")
+async def get_project_analytics(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(Project).where(Project.id == project_id)
+    result = await session.execute(statement)
+    project = result.scalar_one_or_none()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+        
+    # Customer Payments
+    cust_stmt = select(CustomerPayment).where(CustomerPayment.project_id == project_id)
+    cust_res = await session.execute(cust_stmt)
+    customer_payments = cust_res.scalars().all()
+    total_received = sum(p.amount for p in customer_payments)
+    
+    # Vendor Payments
+    vend_stmt = select(VendorPayment).where(VendorPayment.project_id == project_id)
+    vend_res = await session.execute(vend_stmt)
+    vendor_payments = vend_res.scalars().all()
+    total_vendor_paid = sum(p.amount for p in vendor_payments)
+    
+    # Staff Expenses linked to project
+    staff_stmt = select(StaffTransaction).where(StaffTransaction.project_id == project_id)
+    staff_res = await session.execute(staff_stmt)
+    staff_transactions = staff_res.scalars().all()
+    total_staff_paid = sum(t.amount for t in staff_transactions)
+
+    # Loose Expenses linked to project
+    loose_stmt = select(LooseExpense).where(LooseExpense.project_id == project_id)
+    loose_res = await session.execute(loose_stmt)
+    loose_expenses = loose_res.scalars().all()
+    total_loose_paid = sum(e.amount for e in loose_expenses)
+    
+    # Scope-wise received summary
+    scope_stmt = select(ProjectScope).where(ProjectScope.project_id == project_id)
+    scope_res = await session.execute(scope_stmt)
+    scopes = scope_res.scalars().all()
+    
+    scope_received = []
+    for s in scopes:
+        pay_stmt = select(CustomerPayment).where(CustomerPayment.scope_id == s.id)
+        pay_res = await session.execute(pay_stmt)
+        total_scope_received = sum(p.amount for p in pay_res.scalars().all())
+        scope_received.append({
+            "id": s.id,
+            "name": s.name,
+            "contract_amount": s.contract_amount,
+            "received_amount": total_scope_received,
+            "balance": s.contract_amount - total_scope_received
+        })
+
+    # Additional Work
+    add_work_stmt = select(ProjectAdditionalWork).where(ProjectAdditionalWork.project_id == project_id)
+    add_work_res = await session.execute(add_work_stmt)
+    additional_works = add_work_res.scalars().all()
+    total_additional_work = sum(w.amount for w in additional_works)
+
+    # Discounts
+    disc_stmt = select(ProjectDiscount).where(ProjectDiscount.project_id == project_id)
+    disc_res = await session.execute(disc_stmt)
+    discounts = disc_res.scalars().all()
+    total_discount = sum(d.amount for d in discounts)
+
+    contract_amount = float(project.contract_amount or 0)
+    revised_contract_amount = contract_amount + total_additional_work - total_discount
+    total_spent = total_vendor_paid + total_staff_paid + total_loose_paid
+    profit = total_received - total_spent
+    
+    return jsonable_encoder({
+        "contract_amount": contract_amount,
+        "total_additional_work": total_additional_work,
+        "total_discount": total_discount,
+        "revised_contract_amount": revised_contract_amount,
+        "total_received": total_received,
+        "total_vendor_paid": total_vendor_paid,
+        "total_staff_paid": total_staff_paid,
+        "total_loose_paid": total_loose_paid,
+        "loose_expenses": jsonable_encoder(loose_expenses),
+        "outstanding_balance": max(0, revised_contract_amount - total_received),
+        "profit": profit,
+        "scope_breakdown": scope_received,
+        "additional_works": jsonable_encoder(additional_works),
+        "discounts": jsonable_encoder(discounts)
+    })
+
+@api_router.post("/projects/{project_id}/distribute-profit")
+async def distribute_project_profit(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(Project).where(Project.id == project_id)
+    result = await session.execute(statement)
+    project = result.scalar_one_or_none()
+    if not project: raise HTTPException(status_code=404, detail="Project not found")
+    if project.profit_distributed: raise HTTPException(status_code=400, detail="Profit already distributed")
+    if project.status != ProjectStatus.COMPLETED: raise HTTPException(status_code=400, detail="Only completed projects can have profit distributed")
+    cust_stmt = select(CustomerPayment).where(CustomerPayment.project_id == project_id)
+    vend_stmt = select(VendorPayment).where(VendorPayment.project_id == project_id)
+    cust_res = await session.execute(cust_stmt)
+    vend_res = await session.execute(vend_stmt)
+    total_received = sum(p.amount for p in cust_res.scalars().all())
+    total_vendor = sum(p.amount for p in vend_res.scalars().all())
+    profit = total_received - total_vendor
+    if profit <= 0: raise HTTPException(status_code=400, detail=f"No profit to distribute. Profit: {profit}")
+    share_stmt = select(PartnerShare).where(PartnerShare.project_id == project_id)
+    share_res = await session.execute(share_stmt)
+    partner_shares = share_res.scalars().all()
+    distributed = []
+    for share in partner_shares:
+        share_amount = (profit * share.share_percentage) / 100
+        tx = StaffTransaction(staff_id=share.staff_id, transaction_type=StaffTransactionType.PROFIT_SHARE, amount=share_amount, transaction_date=datetime.now(timezone.utc), project_id=project_id, description=f"Profit share ({share.share_percentage}%) from project: {project.name}")
+        session.add(tx)
+        distributed.append({"staff_id": share.staff_id, "percentage": share.share_percentage, "amount": share_amount})
+    project.profit_distributed = True
+    session.add(project)
+    await session.commit()
+    return {"message": "Profit distributed successfully", "project_profit": profit, "distributions": distributed}
+
+class SavePartnerShareInput(PydanticBaseModel):
+    project_id: str
+    partner_id: str
+    profit_percentage: float
+
+@api_router.get("/partner-shares/completed-projects")
+async def get_partner_shares_completed_projects(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    # Fetch completed projects
+    stmt = select(Project).where(Project.status == ProjectStatus.COMPLETED).order_by(Project.created_at.desc())
+    res = await session.execute(stmt)
+    projects = res.scalars().all()
+    
+    # Fetch active partners
+    partner_stmt = select(Staff).where(Staff.staff_type == StaffType.PARTNER, Staff.is_active == True)
+    partner_res = await session.execute(partner_stmt)
+    partners = partner_res.scalars().all()
+    
+    completed_projects_data = []
+    
+    for project in projects:
+        # Calculate revised contract
+        # Additional work
+        add_stmt = select(ProjectAdditionalWork).where(ProjectAdditionalWork.project_id == project.id)
+        add_res = await session.execute(add_stmt)
+        total_additional = sum(float(w.amount or 0) for w in add_res.scalars().all())
+        
+        # Discounts
+        disc_stmt = select(ProjectDiscount).where(ProjectDiscount.project_id == project.id)
+        disc_res = await session.execute(disc_stmt)
+        total_discount = sum(float(d.amount or 0) for d in disc_res.scalars().all())
+        
+        revised_contract = float(project.contract_amount or 0) + total_additional - total_discount
+        
+        # Spent calculation
+        # Vendor Payments
+        vend_stmt = select(VendorPayment).where(VendorPayment.project_id == project.id)
+        vend_res = await session.execute(vend_stmt)
+        total_vendor = sum(float(p.amount or 0) for p in vend_res.scalars().all())
+        
+        # Staff transactions (excluding profit share type to avoid circularity if already distributed)
+        staff_stmt = select(StaffTransaction).where(
+            StaffTransaction.project_id == project.id,
+            StaffTransaction.transaction_type != StaffTransactionType.PROFIT_SHARE
+        )
+        staff_res = await session.execute(staff_stmt)
+        total_staff = sum(float(t.amount or 0) for t in staff_res.scalars().all())
+        
+        # Loose Expenses
+        loose_stmt = select(LooseExpense).where(LooseExpense.project_id == project.id)
+        loose_res = await session.execute(loose_stmt)
+        total_loose = sum(float(e.amount or 0) for e in loose_res.scalars().all())
+        
+        total_spent = total_vendor + total_staff + total_loose
+        net_profit = revised_contract - total_spent
+        
+        # Get Mapped Partner Shares
+        share_stmt = select(PartnerShare).where(PartnerShare.project_id == project.id)
+        share_res = await session.execute(share_stmt)
+        shares = share_res.scalars().all()
+        
+        mapped_shares = []
+        for s in shares:
+            # Get staff name
+            staff_stmt = select(Staff).where(Staff.id == s.staff_id)
+            staff_res = await session.execute(staff_stmt)
+            staff_obj = staff_res.scalar_one_or_none()
+            partner_name = staff_obj.name if staff_obj else "Unknown Partner"
+            
+            payout = net_profit * (s.share_percentage / 100)
+            mapped_shares.append({
+                "id": s.id,
+                "partner_id": s.staff_id,
+                "partner_name": partner_name,
+                "share_percentage": s.share_percentage,
+                "calculated_payout": payout
+            })
+            
+        completed_projects_data.append({
+            "project_id": project.id,
+            "project_name": project.name,
+            "client_name": project.client_name,
+            "contract_amount": project.contract_amount,
+            "revised_contract": revised_contract,
+            "total_spent": total_spent,
+            "net_profit": net_profit,
+            "profit_distributed": project.profit_distributed,
+            "partner_shares": mapped_shares
+        })
+        
+    # Fetch all settlements for partners
+    settlement_stmt = select(StaffTransaction).where(
+        StaffTransaction.transaction_type == StaffTransactionType.SETTLEMENT
+    )
+    settlement_res = await session.execute(settlement_stmt)
+    settlements = settlement_res.scalars().all()
+    
+    partner_settlements = {}
+    for s in settlements:
+        partner_settlements[s.staff_id] = partner_settlements.get(s.staff_id, 0.0) + float(s.amount or 0)
+        
+    return {
+        "projects": completed_projects_data,
+        "partners": [{"id": p.id, "name": p.name, "total_settled": partner_settlements.get(p.id, 0.0)} for p in partners]
+    }
+
+@api_router.post("/partner-shares")
+async def save_partner_share(input: SavePartnerShareInput, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    # Verify project exists
+    proj = await session.get(Project, input.project_id)
+    if not proj: raise HTTPException(status_code=404, detail="Project not found")
+    
+    # Check if a share for this partner and project already exists
+    stmt = select(PartnerShare).where(PartnerShare.project_id == input.project_id, PartnerShare.staff_id == input.partner_id)
+    res = await session.execute(stmt)
+    existing = res.scalar_one_or_none()
+    
+    if existing:
+        existing.share_percentage = input.profit_percentage
+        session.add(existing)
+    else:
+        new_share = PartnerShare(
+            project_id=input.project_id,
+            staff_id=input.partner_id,
+            share_percentage=input.profit_percentage
+        )
+        session.add(new_share)
+        
+    await session.commit()
+    return {"status": "success"}
+
+@api_router.delete("/partner-shares/{share_id}")
+async def delete_partner_share(share_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    share = await session.get(PartnerShare, share_id)
+    if not share: raise HTTPException(status_code=404, detail="Partner share mapping not found")
+    await session.delete(share)
+    await session.commit()
+    return {"status": "success"}
+
+# Vendor Project Contract Routes
+@api_router.post("/vendor-contracts")
+async def create_vendor_contract(input: VendorContract, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    session.add(input)
+    await session.commit()
+    await session.refresh(input)
+    return input
+
+@api_router.get("/vendor-contracts")
+async def get_vendor_contracts(vendor_id: Optional[str] = None, project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(VendorContract)
+    if vendor_id:
+        statement = statement.where(VendorContract.vendor_id == vendor_id)
+    if project_id:
+        statement = statement.where(VendorContract.project_id == project_id)
+    result = await session.execute(statement)
+    return result.scalars().all()
+
+@api_router.delete("/vendor-contracts/{contract_id}")
+async def delete_vendor_contract(contract_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    contract = await session.get(VendorContract, contract_id)
+    if not contract: raise HTTPException(status_code=404, detail="Contract not found")
+    await session.delete(contract)
+    await session.commit()
+    return {"message": "Contract deleted"}
+
+# Customer Routes
+@api_router.post("/customers")
+async def create_customer(input: Customer, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    session.add(input)
+    await session.commit()
+    await session.refresh(input)
+    return input
+
+@api_router.get("/customers")
+async def get_customers(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(Customer).order_by(Customer.name)
+    result = await session.execute(statement)
+    return result.scalars().all()
+
+@api_router.put("/customers/{customer_id}")
+async def update_customer(customer_id: str, input: Customer, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    customer = await session.get(Customer, customer_id)
+    if not customer: raise HTTPException(status_code=404, detail="Customer not found")
+    update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    for key, value in update_data.items():
+        setattr(customer, key, value)
+    await session.commit()
+    await session.refresh(customer)
+    return customer
+
+@api_router.delete("/customers/{customer_id}")
+async def delete_customer(customer_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    customer = await session.get(Customer, customer_id)
+    if not customer: raise HTTPException(status_code=404, detail="Customer not found")
+    await session.delete(customer)
+    await session.commit()
+    return {"message": "Customer deleted"}
+
+# Inquiry Routes
+@api_router.post("/inquiries")
+async def create_inquiry(input: Inquiry, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    input.inquiry_date = normalize_dt(input.inquiry_date)
+    session.add(input)
+    await session.commit()
+    await session.refresh(input)
+    return input
+
+@api_router.get("/inquiries")
+async def get_inquiries(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(Inquiry).order_by(Inquiry.inquiry_date.desc())
+    result = await session.execute(statement)
+    inquiries = result.scalars().all()
+    
+    res = []
+    for inc in inquiries:
+        cust = await session.get(Customer, inc.customer_id)
+        inc_dict = inc.model_dump()
+        inc_dict["customer"] = cust.model_dump() if cust else None
+        res.append(inc_dict)
+    return res
+
+@api_router.put("/inquiries/{inquiry_id}")
+async def update_inquiry(inquiry_id: str, input: Inquiry, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    inquiry = await session.get(Inquiry, inquiry_id)
+    if not inquiry: raise HTTPException(status_code=404, detail="Inquiry not found")
+    update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    for key, value in update_data.items():
+        if key == "inquiry_date": value = normalize_dt(value)
+        setattr(inquiry, key, value)
+    await session.commit()
+    await session.refresh(inquiry)
+    return inquiry
+
+@api_router.delete("/inquiries/{inquiry_id}")
+async def delete_inquiry(inquiry_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    inquiry = await session.get(Inquiry, inquiry_id)
+    if not inquiry: raise HTTPException(status_code=404, detail="Inquiry not found")
+    await session.delete(inquiry)
+    await session.commit()
+    return {"message": "Inquiry deleted"}
+
+@api_router.put("/vendor-contracts/{contract_id}")
+async def update_vendor_contract(contract_id: str, input: VendorContract, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    contract = await session.get(VendorContract, contract_id)
+    if not contract: raise HTTPException(status_code=404, detail="Contract not found")
+    
+    update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    for key, value in update_data.items():
+        setattr(contract, key, value)
+    
+    await session.commit()
+    await session.refresh(contract)
+    return contract
+
+@api_router.get("/projects/{project_id}/ledger")
+async def get_project_ledger(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    try:
+        # 1. Get Project Details
+        project_stmt = select(Project).where(Project.id == project_id)
+        project = (await session.execute(project_stmt)).scalar_one_or_none()
+        if not project: raise HTTPException(status_code=404, detail="Project not found")
+        
+        # 2. Get Inflows (Customer Payments)
+        cust_stmt = select(CustomerPayment).where(CustomerPayment.project_id == project_id).order_by(CustomerPayment.payment_date)
+        customer_payments = (await session.execute(cust_stmt)).scalars().all()
+        
+        # 3. Get Outflows (Vendor Payments)
+        vend_stmt = select(VendorPayment).where(VendorPayment.project_id == project_id).order_by(VendorPayment.payment_date)
+        vendor_payments = (await session.execute(vend_stmt)).scalars().all()
+        
+        # 4. Get Outflows (Staff Expenses)
+        staff_stmt = select(StaffTransaction).where(StaffTransaction.project_id == project_id).order_by(StaffTransaction.transaction_date)
+        staff_transactions = (await session.execute(staff_stmt)).scalars().all()
+
+        # 4b. Get Outflows (Loose Expenses)
+        loose_stmt = select(LooseExpense).where(LooseExpense.project_id == project_id).order_by(LooseExpense.date)
+        loose_expenses = (await session.execute(loose_stmt)).scalars().all()
+
+        # 4c. Get Vendor Contracts
+        contract_stmt = select(VendorContract).where(VendorContract.project_id == project_id)
+        vendor_contracts = (await session.execute(contract_stmt)).scalars().all()
+
+        # 4d. Get Project Additional Works
+        add_work_stmt = select(ProjectAdditionalWork).where(ProjectAdditionalWork.project_id == project_id)
+        additional_works = (await session.execute(add_work_stmt)).scalars().all()
+        total_additional = sum(float(w.amount or 0) for w in additional_works)
+
+        # 4e. Get Project Discounts
+        discount_stmt = select(ProjectDiscount).where(ProjectDiscount.project_id == project_id)
+        project_discounts = (await session.execute(discount_stmt)).scalars().all()
+        total_discount = sum(float(d.amount or 0) for d in project_discounts)
+        
+        # Get Staff list for names
+        staff_list = {str(s.id): getattr(s, 'name', 'Unknown') for s in (await session.execute(select(Staff))).scalars().all()}
+        # Get Vendor list for names
+        vendor_list = {str(v.id): getattr(v, 'name', 'Unknown') for v in (await session.execute(select(Vendor))).scalars().all()}
+
+        # 5. Combine and Sort
+        ledger = []
+        
+        for p in customer_payments:
+            try:
+                mode = getattr(p, 'payment_mode', 'CASH')
+                mode_val = mode.value if hasattr(mode, 'value') else str(mode)
+                ledger.append({
+                    "id": str(p.id),
+                    "date": p.payment_date.isoformat() if getattr(p, 'payment_date', None) else "",
+                    "type": "Inflow",
+                    "category": "Customer Payment",
+                    "particulars": f"From Client: {getattr(project, 'client_name', 'Unknown')}",
+                    "amount": float(getattr(p, 'amount', 0) or 0),
+                    "reference": getattr(p, 'receipt_number', None) or mode_val,
+                    "source_type": "customer_payment"
+                })
+            except Exception as e:
+                logging.error(f"Error processing customer payment {getattr(p, 'id', 'unknown')}: {e}")
+            
+        for p in vendor_payments:
+            try:
+                mode = getattr(p, 'payment_mode', 'CASH')
+                mode_val = mode.value if hasattr(mode, 'value') else str(mode)
+                ledger.append({
+                    "id": str(p.id),
+                    "date": p.payment_date.isoformat() if getattr(p, 'payment_date', None) else "",
+                    "type": "Outflow",
+                    "category": "Vendor Payment",
+                    "particulars": f"To Vendor: {vendor_list.get(str(getattr(p, 'vendor_id', '')), 'Unknown')}",
+                    "amount": float(getattr(p, 'amount', 0) or 0),
+                    "reference": getattr(p, 'invoice_number', None) or mode_val,
+                    "source_type": "vendor_payment"
+                })
+            except Exception as e:
+                logging.error(f"Error processing vendor payment {getattr(p, 'id', 'unknown')}: {e}")
+            
+        for t in staff_transactions:
+            try:
+                t_type = getattr(t, 'transaction_type', 'GIVEN')
+                t_val = t_type.value if hasattr(t_type, 'value') else str(t_type)
+                ledger.append({
+                    "id": str(t.id),
+                    "date": t.transaction_date.isoformat() if getattr(t, 'transaction_date', None) else "",
+                    "type": "Outflow",
+                    "category": f"Staff {t_val}",
+                    "particulars": f"By Staff: {staff_list.get(str(getattr(t, 'staff_id', '')), 'Unknown')}",
+                    "amount": float(getattr(t, 'amount', 0) or 0),
+                    "reference": getattr(t, 'reference_number', None) or getattr(t, 'description', ''),
+                    "source_type": "staff_transaction"
+                })
+            except Exception as e:
+                logging.error(f"Error processing staff transaction {getattr(t, 'id', 'unknown')}: {e}")
+
+        for e in loose_expenses:
+            try:
+                mode = getattr(e, 'payment_mode', 'CASH')
+                mode_val = mode.value if hasattr(mode, 'value') else str(mode)
+                ledger.append({
+                    "id": str(e.id),
+                    "date": e.date.isoformat() if getattr(e, 'date', None) else "",
+                    "type": "Outflow",
+                    "category": f"Loose: {getattr(e, 'category', 'General')}",
+                    "particulars": f"To: {getattr(e, 'vendor_name', 'Unknown')}",
+                    "amount": float(getattr(e, 'amount', 0) or 0),
+                    "reference": mode_val,
+                    "source_type": "loose_expense"
+                })
+            except Exception as ex:
+                logging.error(f"Error processing loose expense {getattr(e, 'id', 'unknown')}: {ex}")
+
+        for w in additional_works:
+            try:
+                is_deduction = float(w.amount or 0) < 0
+                ledger.append({
+                    "id": str(w.id),
+                    "date": w.date.isoformat() if getattr(w, 'date', None) else "",
+                    "type": "Outflow" if is_deduction else "Inflow",
+                    "category": "Reduced Work" if is_deduction else "Extra Work",
+                    "particulars": f"{'Reduced Work' if is_deduction else 'Extra Work'}: {getattr(w, 'title', '')}",
+                    "amount": float(abs(w.amount or 0)),
+                    "reference": getattr(w, 'description', '') or "",
+                    "source_type": "additional_work",
+                    "is_additional_work": True
+                })
+            except Exception as ex:
+                logging.error(f"Error processing additional work {getattr(w, 'id', 'unknown')}: {ex}")
+
+        for d in project_discounts:
+            try:
+                ledger.append({
+                    "id": str(d.id),
+                    "date": d.date.isoformat() if getattr(d, 'date', None) else "",
+                    "type": "Outflow",
+                    "category": "Discount",
+                    "particulars": f"Discount: {getattr(d, 'title', '')}",
+                    "amount": float(d.amount or 0),
+                    "reference": getattr(d, 'description', '') or "",
+                    "source_type": "discount",
+                    "is_discount": True
+                })
+            except Exception as ex:
+                logging.error(f"Error processing discount {getattr(d, 'id', 'unknown')}: {ex}")
+            
+        # Sort by date (handle None/Empty dates)
+        ledger.sort(key=lambda x: x["date"] or "0000-00-00")
+        
+        # 6. Calculate Running Balance
+        balance = 0.0
+        for item in ledger:
+            if item["type"] == "Inflow":
+                balance += item["amount"]
+            else:
+                balance -= item["amount"]
+            item["balance"] = balance
+            
+        # 7. Vendor Specific Summary
+        vendor_sum = []
+        for v_id, v_name in vendor_list.items():
+            try:
+                contract = next((c for c in vendor_contracts if str(getattr(c, 'vendor_id', '')) == v_id), None)
+                paid = sum((getattr(p, 'amount', 0) or 0) for p in vendor_payments if str(getattr(p, 'vendor_id', '')) == v_id)
+                if contract or paid > 0:
+                    c_amt = float(getattr(contract, 'contract_amount', 0) or 0)
+                    vendor_sum.append({
+                        "vendor_id": v_id,
+                        "vendor_name": v_name,
+                        "contract_amount": c_amt,
+                        "total_paid": float(paid),
+                        "remaining": float(c_amt - paid)
+                    })
+            except Exception as ex:
+                logging.error(f"Error processing vendor summary for {v_name}: {ex}")
+
+        total_received = float(sum((getattr(p, 'amount', 0) or 0) for p in customer_payments))
+        total_spent = float(sum((getattr(p, 'amount', 0) or 0) for p in vendor_payments) + sum((getattr(t, 'amount', 0) or 0) for t in staff_transactions) + sum((getattr(e, 'amount', 0) or 0) for e in loose_expenses))
+        revised_contract = float(getattr(project, 'contract_amount', 0) or 0) + total_additional - total_discount
+        project_profit = revised_contract - total_spent
+
+        return jsonable_encoder({
+            "project": {
+                "id": project.id,
+                "name": project.name,
+                "client_name": project.client_name,
+                "original_contract_amount": float(getattr(project, 'contract_amount', 0) or 0),
+                "contract_amount": revised_contract
+            },
+            "ledger": ledger[::-1], 
+            "vendor_summary": vendor_sum,
+            "summary": {
+                "contract_value": revised_contract,
+                "total_received": total_received,
+                "total_spent": total_spent,
+                "total_discount": total_discount,
+                "net_balance": project_profit,
+                "total_inflow": float(sum((getattr(p, 'amount', 0) or 0) for p in customer_payments) + sum(float(w.amount or 0) for w in additional_works if float(w.amount or 0) >= 0)),
+                "total_outflow": float(sum((getattr(p, 'amount', 0) or 0) for p in vendor_payments) + sum((getattr(t, 'amount', 0) or 0) for t in staff_transactions) + sum((getattr(e, 'amount', 0) or 0) for e in loose_expenses) + sum(float(abs(w.amount or 0)) for w in additional_works if float(w.amount or 0) < 0) + total_discount)
+            }
+        })
+    except Exception as e:
+        import traceback
+        error_msg = f"Error in get_project_ledger: {str(e)}\n{traceback.format_exc()}"
+        print(error_msg)
+        raise HTTPException(status_code=500, detail=error_msg)
+@api_router.post("/import/{entity_type}")
+async def import_from_excel(
+    entity_type: str, 
+    file: UploadFile = File(...), 
+    staff_id: Optional[str] = Query(None),
+    session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)
+):
+    if not file.filename.endswith(('.xlsx', '.xls')):
+        raise HTTPException(status_code=400, detail="Invalid file format. Please upload an Excel file.")
+
+    contents = await file.read()
+    df = pd.read_excel(io.BytesIO(contents))
+    
+    # Replace NaN with None for database compatibility
+    df = df.where(pd.notnull(df), None)
+    
+    records_imported = 0
+    errors = []
+
+    if entity_type == "vendors":
+        for _, row in df.iterrows():
+            try:
+                vendor = Vendor(
+                    name=str(row.get("name", "")),
+                    vendor_type=VendorType(row.get("vendor_type", VendorType.OTHER)),
+                    contact_number=str(row.get("contact_number", "")) if row.get("contact_number") else None,
+                    email=str(row.get("email", "")) if row.get("email") else None,
+                    address=str(row.get("address", "")) if row.get("address") else None,
+                )
+                session.add(vendor)
+                records_imported += 1
+            except Exception as e:
+                errors.append(f"Error importing row {_+2}: {str(e)}")
+
+    elif entity_type == "expenses":
+        for _, row in df.iterrows():
+            try:
+                category_val = row.get("category", "Miscellaneous")
+                # Robustly find the enum member
+                category_obj = None
+                if category_val:
+                    for member in ExpenseCategory:
+                        if member.value == category_val:
+                            category_obj = member
+                            break
+                    if not category_obj:
+                        category_obj = ExpenseCategory._missing_(category_val)
+                
+                if not category_obj:
+                    category_obj = ExpenseCategory.MISCELLANEOUS
+                
+                expense = GeneralExpense(
+                    title=str(row.get("title", "")),
+                    amount=float(row.get("amount", 0)),
+                    category=category_obj,
+                    date=normalize_dt(row.get("date", datetime.now())),
+                    description=str(row.get("description", "")) if row.get("description") else None,
+                    payment_mode=PaymentMode(row.get("payment_mode", PaymentMode.CASH)),
+                    paid_by=str(row.get("paid_by", "")) if row.get("paid_by") else None,
+                    added_by=current_user.username
+                )
+                session.add(expense)
+                records_imported += 1
+            except Exception as e:
+                errors.append(f"Error importing row {_+2}: {str(e)}")
+
+    elif entity_type == "service-expenses":
+        for _, row in df.iterrows():
+            try:
+                # Basic validation
+                service_name = row.get("service_name")
+                if not service_name:
+                    errors.append(f"Row {_ + 2}: Service Name is required")
+                    continue
+                
+                amount = row.get("amount")
+                if not amount or float(amount or 0) <= 0:
+                    errors.append(f"Row {_ + 2}: Invalid amount")
+                    continue
+
+                expense = ServiceExpense(
+                    service_name=str(service_name),
+                    category=str(row.get("category", "Professional Services")),
+                    vendor_name=str(row.get("vendor_name", "")) if row.get("vendor_name") else None,
+                    amount=float(amount),
+                    date=normalize_dt(row.get("date", datetime.now())),
+                    description=str(row.get("description", "")) if row.get("description") else None,
+                    payment_mode=PaymentMode(row.get("payment_mode", PaymentMode.CASH)),
+                    paid_by=str(row.get("paid_by", "")) if row.get("paid_by") else None,
+                    added_by=current_user.full_name or current_user.username
+                )
+                session.add(expense)
+                records_imported += 1
+            except Exception as e:
+                errors.append(f"Error importing row {_+2}: {str(e)}")
+
+    elif entity_type == "staff":
+        for _, row in df.iterrows():
+            try:
+                staff = Staff(
+                    name=str(row.get("name", "")),
+                    staff_type=StaffType(row.get("staff_type", StaffType.EMPLOYEE)),
+                    designation=str(row.get("designation", "")) if row.get("designation") else None,
+                    contact_number=str(row.get("contact_number", "")) if row.get("contact_number") else None,
+                    email=str(row.get("email", "")) if row.get("email") else None,
+                    address=str(row.get("address", "")) if row.get("address") else None,
+                    monthly_salary=float(row.get("monthly_salary", 0)) if row.get("monthly_salary") else None,
+                    join_date=normalize_dt(row.get("join_date", datetime.now())),
+                    is_active=True
+                )
+                session.add(staff)
+                records_imported += 1
+            except Exception as e:
+                errors.append(f"Error importing row {_+2}: {str(e)}")
+
+    elif entity_type == "partner-advance":
+        if not staff_id:
+            raise HTTPException(status_code=400, detail="Staff ID is required for partner advance import")
+        
+        # Pre-fetch projects for lookup
+        projects_res = await session.execute(select(Project))
+        projects_map = {p.name.lower(): p.id for p in projects_res.scalars().all()}
+        
+        for _, row in df.iterrows():
+            try:
+                # Basic validation
+                amount = row.get("amount")
+                if not amount or float(amount) <= 0:
+                    errors.append(f"Row {_ + 2}: Invalid amount")
+                    continue
+                
+                date_val = row.get("date")
+                if isinstance(date_val, str):
+                    transaction_date = datetime.strptime(str(date_val), "%Y-%m-%d")
+                elif hasattr(date_val, "to_pydatetime"):
+                    transaction_date = date_val.to_pydatetime()
+                else:
+                    transaction_date = datetime.now()
+
+                project_name = str(row.get("project_name", "")).lower()
+                proj_id = projects_map.get(project_name) if project_name else None
+
+                # Robustly find transaction type
+                tx_type_val = str(row.get("transaction_type", "ADVANCE")).upper().strip()
+                tx_type = StaffTransactionType._missing_(tx_type_val) or StaffTransactionType.ADVANCE
+                
+                # Robustly find ledger type (CASH/BANK)
+                ledger_type_val = str(row.get("ledger_type", "BANK")).upper().strip()
+                if ledger_type_val not in ["CASH", "BANK"]:
+                    ledger_type_val = "BANK"
+
+                tx = StaffTransaction(
+                    staff_id=staff_id,
+                    transaction_type=tx_type,
+                    amount=float(amount),
+                    transaction_date=transaction_date,
+                    project_id=proj_id,
+                    description=str(row.get("description", "")) if row.get("description") else f"Imported {tx_type}",
+                    reference_number=str(row.get("reference_number", "")) if row.get("reference_number") else None,
+                    paid_by=str(row.get("paid_by", "")) if row.get("paid_by") else None,
+                    ledger_type=ledger_type_val
+                )
+                session.add(tx)
+                records_imported += 1
+            except Exception as e:
+                errors.append(f"Row {_ + 2}: {str(e)}")
+    else:
+        raise HTTPException(status_code=400, detail="Unsupported entity type")
+
+    if records_imported > 0:
+        await session.commit()
+    
+    return {
+        "message": f"Successfully imported {records_imported} records.",
+        "errors": errors
+    }
+
+
+# Procurement / Loose Purchase Routes
+@api_router.get("/purchases")
+async def get_purchases(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(LoosePurchase).order_by(LoosePurchase.created_at.desc())
+    if project_id:
+        statement = statement.where(LoosePurchase.project_id == project_id)
+    result = await session.execute(statement)
+    return result.scalars().all()
+
+@api_router.post("/purchases")
+async def create_purchase(purchase: LoosePurchase, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    # Automatically fetch logged in user name
+    purchase.added_by = current_user.username
+    session.add(purchase)
+    await session.commit()
+    await session.refresh(purchase)
+    return purchase
+
+@api_router.put("/purchases/{purchase_id}")
+async def update_purchase(purchase_id: str, purchase_update: LoosePurchase, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(LoosePurchase).where(LoosePurchase.id == purchase_id)
+    result = await session.execute(statement)
+    db_purchase = result.scalar_one_or_none()
+    if not db_purchase:
+        raise HTTPException(status_code=404, detail="Purchase not found")
+    
+    for key, value in purchase_update.model_dump(exclude={"id", "created_at"}).items():
+        setattr(db_purchase, key, value)
+    
+    await session.commit()
+    await session.refresh(db_purchase)
+    return db_purchase
+
+@api_router.delete("/purchases/{purchase_id}")
+async def delete_purchase(purchase_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    statement = select(LoosePurchase).where(LoosePurchase.id == purchase_id)
+    result = await session.execute(statement)
+    purchase = result.scalar_one_or_none()
+    if not purchase:
+        raise HTTPException(status_code=404, detail="Purchase not found")
+    await session.delete(purchase)
+    await session.commit()
+    return {"message": "Purchase deleted"}
+
+@api_router.post("/upload")
+async def upload_file(file: UploadFile = File(...), current_user: User = Depends(get_current_user)):
+    import shutil
+    import uuid
+    from pathlib import Path
+    
+    # Ensure upload directory exists
+    UPLOAD_DIR = Path(__file__).parent / "uploads"
+    UPLOAD_DIR.mkdir(exist_ok=True)
+    
+    file_extension = file.filename.split(".")[-1]
+    new_filename = f"{uuid.uuid4()}.{file_extension}"
+    file_path = UPLOAD_DIR / new_filename
+    
+    with file_path.open("wb") as buffer:
+        shutil.copyfileobj(file.file, buffer)
+        
+    return {"url": f"/uploads/{new_filename}", "filename": new_filename}
+
+
+# Analytics: Dashboard Summary
+@api_router.get("/analytics/dashboard")
+async def get_dashboard_analytics(
+    year: Optional[int] = None, 
+    months: Optional[str] = None, 
+    session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)
+):
+    # Aggregates for dashboard
+    projects_res = await session.execute(select(Project))
+    projects = projects_res.scalars().all()
+    
+    cust_stmt = select(CustomerPayment)
+    vend_stmt = select(VendorPayment)
+    exp_stmt = select(GeneralExpense)
+    staff_exp_stmt = select(StaffTransaction).where(StaffTransaction.transaction_type == StaffTransactionType.EXPENSE)
+    
+    if year:
+        cust_stmt = cust_stmt.where(extract('year', CustomerPayment.payment_date) == year)
+        vend_stmt = vend_stmt.where(extract('year', VendorPayment.payment_date) == year)
+        exp_stmt = exp_stmt.where(extract('year', GeneralExpense.date) == year)
+        staff_exp_stmt = staff_exp_stmt.where(extract('year', StaffTransaction.transaction_date) == year)
+    
+    if months:
+        month_list = [int(m) for m in months.split(',')]
+        cust_stmt = cust_stmt.where(extract('month', CustomerPayment.payment_date).in_(month_list))
+        vend_stmt = vend_stmt.where(extract('month', VendorPayment.payment_date).in_(month_list))
+        exp_stmt = exp_stmt.where(extract('month', GeneralExpense.date).in_(month_list))
+        staff_exp_stmt = staff_exp_stmt.where(extract('month', StaffTransaction.transaction_date).in_(month_list))
+
+    cust_payments_res = await session.execute(cust_stmt)
+    total_revenue = sum(p.amount for p in cust_payments_res.scalars().all())
+    
+    vend_payments_res = await session.execute(vend_stmt)
+    total_vendor_payments = sum(p.amount for p in vend_payments_res.scalars().all())
+    
+    gen_expenses_res = await session.execute(exp_stmt)
+    total_general_expenses = sum(p.amount for p in gen_expenses_res.scalars().all())
+
+    staff_expenses_res = await session.execute(staff_exp_stmt)
+    total_staff_expenses = sum(p.amount for p in staff_expenses_res.scalars().all())
+    
+    total_project_expenses = total_vendor_payments + total_staff_expenses
+    total_profit = total_revenue - total_project_expenses - total_general_expenses
+    
+    active_projects = len([p for p in projects if p.status == ProjectStatus.ACTIVE])
+    
+    # Inquiries Analytics
+    inc_stmt = select(Inquiry)
+    if year:
+        inc_stmt = inc_stmt.where(extract('year', Inquiry.inquiry_date) == year)
+    if months:
+        inc_stmt = inc_stmt.where(extract('month', Inquiry.inquiry_date).in_(month_list))
+    
+    inquiries_list = (await session.execute(inc_stmt)).scalars().all()
+    total_inquiries = len(inquiries_list)
+    converted_inquiries = len([i for i in inquiries_list if i.status == InquiryStatus.CONVERTED or i.status == "CONVERTED"])
+    conversion_rate = round((converted_inquiries / total_inquiries * 100), 1) if total_inquiries > 0 else 0
+
+    return {
+        "total_revenue": total_revenue,
+        "total_vendor_payments": total_project_expenses,
+        "total_general_expenses": total_general_expenses,
+        "total_profit": total_profit,
+        "total_projects": len(projects),
+        "active_projects": active_projects,
+        "total_inquiries": total_inquiries,
+        "conversion_rate": conversion_rate,
+        "converted_leads": converted_inquiries
+    }
+
+# Auth Routes
+@api_router.post("/auth/login")
+async def login(input: LoginInput, session: AsyncSession = Depends(get_session)):
+    logger.info(f"Login attempt for user: {input.username}")
+    statement = select(User).where(User.username == input.username)
+    result = await session.execute(statement)
+    user = result.scalar_one_or_none()
+    
+    if not user:
+        logger.warning(f"Login failed: User {input.username} not found")
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+        
+    if not verify_password(input.password, user.hashed_password):
+        logger.warning(f"Login failed: Incorrect password for user {input.username}")
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    
+    logger.info(f"Login successful for user: {input.username}, role: {user.role}")
+    access_token = create_access_token(data={"sub": user.username, "role": user.role})
+    return {
+        "access_token": access_token, 
+        "token_type": "bearer", 
+        "user": {
+            "id": user.id,
+            "username": user.username, 
+            "full_name": user.full_name, 
+            "role": user.role,
+            "profile_image": user.profile_image,
+            "linked_staff_id": user.linked_staff_id
+        }
+    }
+
+@api_router.get("/auth/me")
+async def get_me(current_user: User = Depends(get_current_user)):
+    return {
+        "id": current_user.id,
+        "username": current_user.username,
+        "full_name": current_user.full_name,
+        "role": current_user.role,
+        "profile_image": current_user.profile_image,
+        "linked_staff_id": current_user.linked_staff_id
+    }
+
+
+@api_router.post("/auth/setup-admin")
+async def setup_admin(input: UserCreate, session: AsyncSession = Depends(get_session)):
+    # Check if any users exist
+    result = await session.execute(select(User))
+    if result.scalars().first():
+        raise HTTPException(status_code=400, detail="Admin setup already completed")
+    
+    user_obj = User(
+        username=input.username,
+        full_name=input.full_name,
+        hashed_password=get_password_hash(input.password),
+        role=Role.ADMIN
+    )
+    session.add(user_obj)
+    await session.commit()
+    await session.refresh(user_obj)
+    return {"message": "Admin user created successfully", "username": user_obj.username}
+
+@api_router.get("/users")
+async def get_users(session: AsyncSession = Depends(get_session), admin_user: User = Depends(get_admin_user)):
+    result = await session.execute(select(User))
+    users = result.scalars().all()
+    # Return everything except hashed_password
+    return [u.model_dump(exclude={"hashed_password"}) for u in users]
+
+@api_router.post("/users")
+async def create_user(input: UserCreate, session: AsyncSession = Depends(get_session), admin_user: User = Depends(get_admin_user)):
+    # Check if username exists
+    stmt = select(User).where(User.username == input.username)
+    existing = await session.execute(stmt)
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=400, detail="Username already exists")
+        
+    user_obj = User(
+        username=input.username,
+        full_name=input.full_name,
+        hashed_password=get_password_hash(input.password),
+        role=input.role
+    )
+    session.add(user_obj)
+    await session.commit()
+    await session.refresh(user_obj)
+    return user_obj.model_dump(exclude={"hashed_password"})
+
+@api_router.put("/users/{user_id}")
+async def update_user(user_id: str, input: UserCreate, session: AsyncSession = Depends(get_session), admin_user: User = Depends(get_admin_user)):
+    stmt = select(User).where(User.id == user_id)
+    result = await session.execute(stmt)
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    user.username = input.username
+    user.full_name = input.full_name
+    user.role = input.role
+    
+    # Only update password if provided and not dummy/empty
+    if input.password and input.password != "********":
+        user.hashed_password = get_password_hash(input.password)
+        
+    await session.commit()
+    await session.refresh(user)
+    return user.model_dump(exclude={"hashed_password"})
+
+@api_router.delete("/users/{user_id}")
+async def delete_user(user_id: str, session: AsyncSession = Depends(get_session), admin_user: User = Depends(get_admin_user)):
+    stmt = select(User).where(User.id == user_id)
+    result = await session.execute(stmt)
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+        
+    await session.delete(user)
+    await session.commit()
+    return {"message": "User deleted successfully"}
+
+# Master Management Routes
+@api_router.get("/masters/vendor-types")
+async def get_vendor_types(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    result = await session.execute(select(VendorTypeMaster).order_by(VendorTypeMaster.name))
+    return result.scalars().all()
+
+@api_router.post("/masters/vendor-types")
+async def create_vendor_type(input: VendorTypeMaster, session: AsyncSession = Depends(get_session), admin_user: User = Depends(get_admin_user)):
+    session.add(input)
+    await session.commit()
+    await session.refresh(input)
+    return input
+
+@api_router.delete("/masters/vendor-types/{vt_id}")
+async def delete_vendor_type(vt_id: str, session: AsyncSession = Depends(get_session), admin_user: User = Depends(get_admin_user)):
+    vt = await session.get(VendorTypeMaster, vt_id)
+    if not vt: raise HTTPException(status_code=404, detail="Vendor type not found")
+    await session.delete(vt)
+    await session.commit()
+    return {"message": "Vendor type deleted"}
+
+@api_router.get("/masters/designations")
+async def get_designations(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    result = await session.execute(select(DesignationMaster).order_by(DesignationMaster.name))
+    return result.scalars().all()
+
+@api_router.post("/masters/designations")
+async def create_designation(input: DesignationMaster, session: AsyncSession = Depends(get_session), admin_user: User = Depends(get_admin_user)):
+    session.add(input)
+    await session.commit()
+    await session.refresh(input)
+    return input
+
+@api_router.delete("/masters/designations/{d_id}")
+async def delete_designation(d_id: str, session: AsyncSession = Depends(get_session), admin_user: User = Depends(get_admin_user)):
+    await session.commit()
+    return {"message": "Designation deleted"}
+
+# Permission Management Routes
+@api_router.get("/permissions")
+async def get_permissions(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+    result = await session.execute(select(PermissionMapping))
+    return result.scalars().all()
+
+@api_router.post("/permissions/sync")
+async def sync_permissions(permissions: List[dict], session: AsyncSession = Depends(get_session), admin_user: User = Depends(get_admin_user)):
+    # Simple strategy: clear and re-insert
+    await session.execute(text("DELETE FROM permissionmapping"))
+    for p in permissions:
+        mapping = PermissionMapping(
+            role=p['role'],
+            module_id=p['module_id'],
+            is_enabled=p['is_enabled']
+        )
+        session.add(mapping)
+    await session.commit()
+    return {"message": "Permissions synced successfully"}
+
+@api_router.get("/ping")
+async def ping():
+    return {"status": "ok"}
+
+@app.get("/")
+async def root():
+    return {"message": "Project Management API (SQL Version)"}
+
+@api_router.post("/admin/restart")
+async def restart_server():
+    # Force process exit. IIS will restart it automatically.
+    import os
+    os._exit(0)
+
+app.mount("/uploads", StaticFiles(directory=str(ROOT_DIR / "uploads")), name="uploads")
+
+app.include_router(api_router, prefix="/api")
+app.include_router(api_router, prefix="")
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
