@@ -47,7 +47,7 @@ const ProjectModal = ({ project, onClose }) => {
 
   const handleStatusChange = (newStatus) => {
     let newEndDate = formData.end_date;
-    if (newStatus === "Completed" && !formData.end_date) {
+    if ((newStatus === "COMPLETED" || newStatus === "CANCELLED" || newStatus === "Completed") && !formData.end_date) {
       newEndDate = new Date().toISOString().split("T")[0];
     }
     setFormData({ ...formData, status: newStatus, end_date: newEndDate });
@@ -145,6 +145,7 @@ const ProjectModal = ({ project, onClose }) => {
                     <option value="ACTIVE">Active</option>
                     <option value="COMPLETED">Completed</option>
                     <option value="ON_HOLD">On Hold</option>
+                    <option value="CANCELLED">Cancelled</option>
                   </select>
                 </div>
                 <div>

@@ -9,6 +9,7 @@ import {
   Users, 
   Plus, 
   Trash2, 
+  Pencil,
   Percent,
   CheckCircle,
   UserCheck,
@@ -39,6 +40,23 @@ const PartnerProfitSharing = ({ onBack, canGoBack }) => {
   const [settlementReferenceNumber, setSettlementReferenceNumber] = useState("");
   const [settlementDescription, setSettlementDescription] = useState("");
 
+  // Project Type filter
+  const [typeFilter, setTypeFilter] = useState("all");
+
+  // History modal states
+  const [isHistoryModalOpen, setIsHistoryModalOpen] = useState(false);
+  const [historyPartner, setHistoryPartner] = useState(null);
+  const [settlementList, setSettlementList] = useState([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+
+  // Edit Settlement states
+  const [editingSettlement, setEditingSettlement] = useState(null);
+  const [editAmount, setEditAmount] = useState("");
+  const [editDate, setEditDate] = useState("");
+  const [editLedgerType, setEditLedgerType] = useState("BANK");
+  const [editReferenceNumber, setEditReferenceNumber] = useState("");
+  const [editDescription, setEditDescription] = useState("");
+
   const fetchData = async () => {
     try {
       setLoading(true);
@@ -61,16 +79,26 @@ const PartnerProfitSharing = ({ onBack, canGoBack }) => {
 
   const formatPercent = (pct) => `${Number(pct).toFixed(1)}%`;
 
-  // Filter projects by search term
-  const filteredProjects = data.projects.filter(p => 
-    p.project_name?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    p.client_name?.toLowerCase().includes(searchTerm.toLowerCase())
-  );
+  // Filter projects by search term and project type
+  const filteredProjects = data.projects.filter(p => {
+    const matchesSearch = !searchTerm ||
+      p.project_name?.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      p.client_name?.toLowerCase().includes(searchTerm.toLowerCase());
+      
+    const matchesType = typeFilter === "all" ||
+      (p.project_type && (
+        p.project_type.toUpperCase() === typeFilter.toUpperCase() ||
+        p.project_type.toUpperCase().includes(typeFilter.toUpperCase()) ||
+        typeFilter.toUpperCase().includes(p.project_type.toUpperCase())
+      ));
+      
+    return matchesSearch && matchesType;
+  });
 
   // Calculate summary metrics
-  const totalCompletedProjects = data.projects.length;
-  const totalNetProfit = data.projects.reduce((sum, p) => sum + (p.net_profit || 0), 0);
-  const totalPartnerPayouts = data.projects.reduce((sum, p) => 
+  const totalCompletedProjects = filteredProjects.length;
+  const totalNetProfit = filteredProjects.reduce((sum, p) => sum + (p.net_profit || 0), 0);
+  const totalPartnerPayouts = filteredProjects.reduce((sum, p) => 
     sum + p.partner_shares.reduce((subSum, s) => subSum + (s.calculated_payout || 0), 0)
   , 0);
 
@@ -160,6 +188,93 @@ const PartnerProfitSharing = ({ onBack, canGoBack }) => {
     } catch (error) {
       console.error(error);
       toast.error("Failed to record settlement");
+    }
+  };
+
+  // Open History modal
+  const handleOpenHistoryModal = async (partner) => {
+    setHistoryPartner(partner);
+    setIsHistoryModalOpen(true);
+    fetchSettlements(partner.id);
+  };
+
+  const handleCloseHistoryModal = () => {
+    setIsHistoryModalOpen(false);
+    setHistoryPartner(null);
+    setSettlementList([]);
+    setEditingSettlement(null);
+  };
+
+  const fetchSettlements = async (partnerId) => {
+    try {
+      setHistoryLoading(true);
+      const response = await axios.get(`${API}/staff-transactions?staff_id=${partnerId}`);
+      const filtered = response.data.filter(tx => tx.transaction_type === "SETTLEMENT");
+      setSettlementList(filtered);
+    } catch (error) {
+      console.error(error);
+      toast.error("Failed to load settlements");
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  const handleDeleteSettlement = async (txId) => {
+    if (!window.confirm("Are you sure you want to delete this settlement transaction?")) return;
+    try {
+      await axios.delete(`${API}/staff-transactions/${txId}`);
+      toast.success("Settlement deleted successfully");
+      fetchSettlements(historyPartner.id);
+      fetchData();
+    } catch (error) {
+      console.error(error);
+      toast.error("Failed to delete settlement");
+    }
+  };
+
+  const handleStartEdit = (settlement) => {
+    setEditingSettlement(settlement);
+    setEditAmount(String(settlement.amount));
+    setEditDate(new Date(settlement.transaction_date).toISOString().split("T")[0]);
+    setEditLedgerType(settlement.ledger_type || "BANK");
+    setEditReferenceNumber(settlement.reference_number || "");
+    setEditDescription(settlement.description || "");
+  };
+
+  const handleCancelEdit = () => {
+    setEditingSettlement(null);
+  };
+
+  const handleSaveEditSettlement = async (e) => {
+    e.preventDefault();
+    if (!editAmount) {
+      toast.error("Please enter a settlement amount");
+      return;
+    }
+    const amt = parseFloat(editAmount);
+    if (isNaN(amt) || amt <= 0) {
+      toast.error("Amount must be greater than 0");
+      return;
+    }
+
+    try {
+      await axios.put(`${API}/staff-transactions/${editingSettlement.id}`, {
+        staff_id: historyPartner.id,
+        transaction_type: "SETTLEMENT",
+        amount: amt,
+        transaction_date: new Date(editDate).toISOString(),
+        description: editDescription || `Settlement of partner earnings for ${historyPartner.name}`,
+        reference_number: editReferenceNumber || null,
+        ledger_type: editLedgerType,
+        is_advance: false
+      });
+      toast.success("Settlement updated successfully");
+      setEditingSettlement(null);
+      fetchSettlements(historyPartner.id);
+      fetchData();
+    } catch (error) {
+      console.error(error);
+      toast.error("Failed to update settlement");
     }
   };
 
@@ -299,15 +414,27 @@ const PartnerProfitSharing = ({ onBack, canGoBack }) => {
           <div className="p-5 border-b border-gray-200 dark:border-gray-800 flex flex-wrap items-center justify-between gap-4 bg-gray-50/50 dark:bg-gray-900/50">
             <h2 className="text-lg font-bold text-gray-900 dark:text-white">Project Profit Allocations</h2>
             
-            <div className="relative w-full max-w-xs">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-              <input
-                type="text"
-                placeholder="Search projects..."
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                className="w-full pl-9 pr-4 py-2 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg text-sm text-gray-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-slate-700"
-              />
+            <div className="flex items-center space-x-3 w-full sm:w-auto">
+              <select
+                value={typeFilter}
+                onChange={(e) => setTypeFilter(e.target.value)}
+                className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg px-3 py-2 text-sm text-gray-950 dark:text-white focus:ring-2 focus:ring-slate-700 focus:outline-none min-w-[140px]"
+              >
+                <option value="all">All Types</option>
+                <option value="TURNKEY">Turnkey</option>
+                <option value="CONSULTATION">Consultation</option>
+              </select>
+
+              <div className="relative w-full max-w-xs">
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                <input
+                  type="text"
+                  placeholder="Search projects..."
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  className="w-full pl-9 pr-4 py-2 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg text-sm text-gray-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-slate-700"
+                />
+              </div>
             </div>
           </div>
 
@@ -334,7 +461,23 @@ const PartnerProfitSharing = ({ onBack, canGoBack }) => {
                     return (
                       <tr key={proj.project_id} className="hover:bg-gray-50 dark:hover:bg-gray-800/30 transition-colors">
                         <td className="px-6 py-4">
-                          <div className="font-bold text-gray-900 dark:text-white">{proj.project_name}</div>
+                          <div className="flex items-center space-x-2">
+                            <span className="font-bold text-gray-900 dark:text-white">{proj.project_name}</span>
+                            {proj.project_type && (
+                              <span className={`px-2 py-0.5 text-[10px] font-semibold rounded-full ${
+                                proj.project_type.toUpperCase() === "TURNKEY"
+                                  ? "bg-purple-100 text-purple-800 dark:bg-purple-900/30 dark:text-purple-300"
+                                  : "bg-indigo-100 text-indigo-800 dark:bg-indigo-900/30 dark:text-indigo-300"
+                              }`}>
+                                {proj.project_type.toUpperCase() === "TURNKEY" ? "Turnkey" : "Consultation"}
+                              </span>
+                            )}
+                            {proj.status && proj.status.toUpperCase() === "CANCELLED" && (
+                              <span className="px-2 py-0.5 text-[10px] font-semibold rounded-full bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-300">
+                                Cancelled
+                              </span>
+                            )}
+                          </div>
                           <div className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">Client: {proj.client_name}</div>
                           <div className="text-xs text-gray-400 mt-1">
                             Contract: {formatCurrency(proj.revised_contract)} | Spent: {formatCurrency(proj.total_spent)}
@@ -418,12 +561,21 @@ const PartnerProfitSharing = ({ onBack, canGoBack }) => {
                           {formatCurrency(outstanding)}
                         </div>
                       </div>
-                      <button
-                        onClick={() => handleOpenSettlementModal(p)}
-                        className="bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/40 dark:hover:bg-indigo-900/60 text-indigo-600 dark:text-indigo-400 text-xs font-bold px-2.5 py-1.5 rounded-lg transition-all"
-                      >
-                        Settle Paid
-                      </button>
+                      <div className="flex space-x-2">
+                        <button
+                          onClick={() => handleOpenHistoryModal(p)}
+                          className="bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-300 text-xs font-bold px-2.5 py-1.5 rounded-lg transition-all"
+                          title="Settlement History"
+                        >
+                          History
+                        </button>
+                        <button
+                          onClick={() => handleOpenSettlementModal(p)}
+                          className="bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/40 dark:hover:bg-indigo-900/60 text-indigo-600 dark:text-indigo-400 text-xs font-bold px-2.5 py-1.5 rounded-lg transition-all"
+                        >
+                          Settle Paid
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -646,6 +798,179 @@ const PartnerProfitSharing = ({ onBack, canGoBack }) => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Settlement History Modal */}
+      {isHistoryModalOpen && historyPartner && (
+        <div className="fixed inset-0 z-50 overflow-y-auto bg-black/60 flex items-center justify-center p-4 backdrop-blur-sm animate-in fade-in duration-250">
+          <div className="bg-white dark:bg-gray-900 rounded-2xl max-w-2xl w-full border border-gray-200 dark:border-gray-800 overflow-hidden shadow-2xl">
+            {/* Modal Header */}
+            <div className="p-5 border-b border-gray-200 dark:border-gray-800 flex justify-between items-center bg-gray-50 dark:bg-gray-800/30">
+              <div>
+                <h3 className="text-lg font-bold text-gray-900 dark:text-white">Settlement History</h3>
+                <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">Partner: {historyPartner.name}</p>
+              </div>
+              <button 
+                onClick={handleCloseHistoryModal} 
+                className="text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 p-1.5 rounded-full hover:bg-gray-100 dark:hover:bg-gray-800 transition-all"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Modal Content */}
+            <div className="p-5 overflow-y-auto max-h-[60vh]">
+              {historyLoading ? (
+                <div className="flex justify-center items-center py-10">
+                  <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-slate-900 dark:border-white"></div>
+                </div>
+              ) : settlementList.length > 0 ? (
+                <div className="overflow-x-auto border border-gray-200 dark:border-gray-800 rounded-xl">
+                  <table className="min-w-full divide-y divide-gray-200 dark:divide-gray-800">
+                    <thead className="bg-gray-50 dark:bg-gray-800/50">
+                      <tr>
+                        <th className="px-3 py-3 text-left text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">Date</th>
+                        <th className="px-3 py-3 text-left text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">Amount</th>
+                        <th className="px-3 py-3 text-left text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">Ledger</th>
+                        <th className="px-3 py-3 text-left text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">Ref No</th>
+                        <th className="px-3 py-3 text-left text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">Description</th>
+                        <th className="px-3 py-3 text-right text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-200 dark:divide-gray-800 bg-white dark:bg-gray-900">
+                      {settlementList.map((sett) => {
+                        const isEditing = editingSettlement && editingSettlement.id === sett.id;
+                        
+                        if (isEditing) {
+                          return (
+                            <tr key={sett.id} className="bg-indigo-50/30 dark:bg-indigo-950/20">
+                              <td className="px-3 py-2">
+                                <input
+                                  type="date"
+                                  required
+                                  value={editDate}
+                                  onChange={(e) => setEditDate(e.target.value)}
+                                  className="w-full bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-xs text-gray-950 dark:text-white focus:outline-none"
+                                />
+                              </td>
+                              <td className="px-3 py-2">
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  min="0.01"
+                                  required
+                                  value={editAmount}
+                                  onChange={(e) => setEditAmount(e.target.value)}
+                                  className="w-full max-w-[80px] bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-xs text-gray-955 dark:text-white focus:outline-none font-bold"
+                                />
+                              </td>
+                              <td className="px-3 py-2">
+                                <select
+                                  value={editLedgerType}
+                                  onChange={(e) => setEditLedgerType(e.target.value)}
+                                  className="w-full bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-xs text-gray-950 dark:text-white focus:outline-none"
+                                >
+                                  <option value="BANK">BANK</option>
+                                  <option value="CASH">CASH</option>
+                                </select>
+                              </td>
+                              <td className="px-3 py-2">
+                                <input
+                                  type="text"
+                                  placeholder="Ref No"
+                                  value={editReferenceNumber}
+                                  onChange={(e) => setEditReferenceNumber(e.target.value)}
+                                  className="w-full bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-xs text-gray-950 dark:text-white focus:outline-none"
+                                />
+                              </td>
+                              <td className="px-3 py-2">
+                                <input
+                                  type="text"
+                                  placeholder="Description"
+                                  value={editDescription}
+                                  onChange={(e) => setEditDescription(e.target.value)}
+                                  className="w-full bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded px-2 py-1 text-xs text-gray-950 dark:text-white focus:outline-none"
+                                />
+                              </td>
+                              <td className="px-3 py-2 text-right">
+                                <div className="flex justify-end space-x-1">
+                                  <button
+                                    onClick={handleSaveEditSettlement}
+                                    className="text-emerald-600 hover:text-emerald-700 dark:text-emerald-400 font-bold px-1.5 py-0.5 rounded hover:bg-emerald-50 dark:hover:bg-emerald-950/20 text-xs"
+                                  >
+                                    Save
+                                  </button>
+                                  <button
+                                    onClick={handleCancelEdit}
+                                    className="text-gray-500 hover:text-gray-700 dark:text-gray-400 px-1.5 py-0.5 rounded hover:bg-gray-100 dark:hover:bg-gray-800 text-xs"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        }
+
+                        return (
+                          <tr key={sett.id} className="hover:bg-gray-50 dark:hover:bg-gray-800/20 text-xs text-gray-700 dark:text-gray-300">
+                            <td className="px-3 py-3 font-medium">
+                              {new Date(sett.transaction_date).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}
+                            </td>
+                            <td className="px-3 py-3 font-bold text-gray-900 dark:text-white">
+                              {formatCurrency(sett.amount)}
+                            </td>
+                            <td className="px-3 py-3">
+                              <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                sett.ledger_type === "BANK" 
+                                  ? "bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-300" 
+                                  : "bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300"
+                              }`}>
+                                {sett.ledger_type || "BANK"}
+                              </span>
+                            </td>
+                            <td className="px-3 py-3 truncate max-w-[80px]" title={sett.reference_number}>{sett.reference_number || "-"}</td>
+                            <td className="px-3 py-3 truncate max-w-[120px]" title={sett.description}>{sett.description || "-"}</td>
+                            <td className="px-3 py-3 text-right">
+                              <div className="flex justify-end space-x-1.5">
+                                <button
+                                  onClick={() => handleStartEdit(sett)}
+                                  className="text-blue-600 hover:text-blue-800 dark:text-blue-400 p-1 hover:bg-blue-50 dark:hover:bg-blue-950/30 rounded"
+                                  title="Edit"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  onClick={() => handleDeleteSettlement(sett.id)}
+                                  className="text-red-600 hover:text-red-800 dark:text-red-400 p-1 hover:bg-red-50 dark:hover:bg-red-950/30 rounded"
+                                  title="Delete"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <p className="text-sm text-gray-400 italic text-center py-6">No settlement history found for this partner.</p>
+              )}
+            </div>
+
+            {/* Modal Footer */}
+            <div className="p-5 border-t border-gray-200 dark:border-gray-800 bg-gray-50 dark:bg-gray-800/30 flex justify-end">
+              <button
+                onClick={handleCloseHistoryModal}
+                className="px-4 py-2 bg-gray-200 hover:bg-gray-300 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-300 rounded-lg text-sm font-semibold transition-all"
+              >
+                Close
+              </button>
+            </div>
           </div>
         </div>
       )}

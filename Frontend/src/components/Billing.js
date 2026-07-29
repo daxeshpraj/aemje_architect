@@ -40,6 +40,16 @@ const formatDate = (dateStr) => {
   return `${day}/${month}/${year}`;
 };
 
+const toLocalDateString = (dateObj) => {
+  if (!dateObj) return "";
+  const d = new Date(dateObj);
+  if (isNaN(d.getTime())) return "";
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
 export default function Billing() {
   const [projects, setProjects] = useState([]);
   const [selectedProjectId, setSelectedProjectId] = useState("");
@@ -73,7 +83,7 @@ export default function Billing() {
   const [workFormData, setWorkFormData] = useState({
     title: "",
     amount: "",
-    date: new Date().toISOString().substring(0, 10),
+    date: toLocalDateString(new Date()),
     description: "",
     variationType: "ADDITION" // "ADDITION" | "DEDUCTION"
   });
@@ -81,7 +91,7 @@ export default function Billing() {
   const [discountFormData, setDiscountFormData] = useState({
     title: "",
     amount: "",
-    date: new Date().toISOString().substring(0, 10),
+    date: toLocalDateString(new Date()),
     description: ""
   });
 
@@ -170,7 +180,7 @@ export default function Billing() {
     setWorkFormData({
       title: "",
       amount: "",
-      date: new Date().toISOString().substring(0, 10),
+      date: toLocalDateString(new Date()),
       description: "",
       variationType: "ADDITION"
     });
@@ -182,7 +192,7 @@ export default function Billing() {
     setWorkFormData({
       title: work.title,
       amount: Math.abs(work.amount).toString(),
-      date: new Date(work.date).toISOString().substring(0, 10),
+      date: toLocalDateString(work.date),
       description: work.description || "",
       variationType: work.amount < 0 ? "DEDUCTION" : "ADDITION"
     });
@@ -237,7 +247,7 @@ export default function Billing() {
     setDiscountFormData({
       title: "",
       amount: "",
-      date: new Date().toISOString().substring(0, 10),
+      date: toLocalDateString(new Date()),
       description: ""
     });
     setIsDiscountModalOpen(true);
@@ -248,7 +258,7 @@ export default function Billing() {
     setDiscountFormData({
       title: discount.title,
       amount: discount.amount.toString(),
-      date: new Date(discount.date).toISOString().substring(0, 10),
+      date: toLocalDateString(discount.date),
       description: discount.description || ""
     });
     setIsDiscountModalOpen(true);

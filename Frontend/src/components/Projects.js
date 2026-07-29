@@ -104,6 +104,8 @@ const Projects = ({ onUpdate, onBack, canGoBack }) => {
         return "bg-green-100 text-green-800";
       case "COMPLETED":
         return "bg-slate-100 text-slate-800";
+      case "CANCELLED":
+        return "bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-300";
       case "ON_HOLD":
       case "ON HOLD":
         return "bg-yellow-100 text-yellow-800";
@@ -291,6 +293,7 @@ const Projects = ({ onUpdate, onBack, canGoBack }) => {
               <option value="ACTIVE">Active</option>
               <option value="COMPLETED">Completed</option>
               <option value="ON_HOLD">On Hold</option>
+              <option value="CANCELLED">Cancelled</option>
             </select>
           </div>
           <select
@@ -335,7 +338,15 @@ const Projects = ({ onUpdate, onBack, canGoBack }) => {
                 </div>
                 <div className="flex flex-col items-end space-y-1">
                   <span className={`px-2 py-1 text-xs font-medium rounded-full ${getStatusColor(project.status)}`}>
-                    {project.status ? (project.status.toUpperCase() === "ACTIVE" ? "Active" : project.status.toUpperCase() === "COMPLETED" ? "Completed" : "On Hold") : ""}
+                    {project.status ? (
+                      project.status.toUpperCase() === "ACTIVE" 
+                        ? "Active" 
+                        : project.status.toUpperCase() === "COMPLETED" 
+                          ? "Completed" 
+                          : project.status.toUpperCase() === "CANCELLED"
+                            ? "Cancelled"
+                            : "On Hold"
+                    ) : ""}
                   </span>
                   {isOverdue(project) && (
                     <span className="px-2 py-1 text-xs font-medium rounded-full bg-red-100 text-red-800 animate-pulse">

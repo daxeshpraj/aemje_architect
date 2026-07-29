@@ -342,6 +342,7 @@ class ProjectStatus(str, Enum):
     ACTIVE = "ACTIVE"
     COMPLETED = "COMPLETED"
     ON_HOLD = "ON_HOLD"
+    CANCELLED = "CANCELLED"
     
     @classmethod
     def _missing_(cls, value):
@@ -1994,8 +1995,10 @@ class SavePartnerShareInput(PydanticBaseModel):
 
 @api_router.get("/partner-shares/completed-projects")
 async def get_partner_shares_completed_projects(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    # Fetch completed projects
-    stmt = select(Project).where(Project.status == ProjectStatus.COMPLETED).order_by(Project.created_at.desc())
+    # Fetch completed and cancelled projects
+    stmt = select(Project).where(
+        (Project.status == ProjectStatus.COMPLETED) | (Project.status == ProjectStatus.CANCELLED)
+    ).order_by(Project.created_at.desc())
     res = await session.execute(stmt)
     projects = res.scalars().all()
     
@@ -2008,17 +2011,23 @@ async def get_partner_shares_completed_projects(session: AsyncSession = Depends(
     
     for project in projects:
         # Calculate revised contract
-        # Additional work
-        add_stmt = select(ProjectAdditionalWork).where(ProjectAdditionalWork.project_id == project.id)
-        add_res = await session.execute(add_stmt)
-        total_additional = sum(float(w.amount or 0) for w in add_res.scalars().all())
-        
-        # Discounts
-        disc_stmt = select(ProjectDiscount).where(ProjectDiscount.project_id == project.id)
-        disc_res = await session.execute(disc_stmt)
-        total_discount = sum(float(d.amount or 0) for d in disc_res.scalars().all())
-        
-        revised_contract = float(project.contract_amount or 0) + total_additional - total_discount
+        if project.status == ProjectStatus.CANCELLED:
+            # For cancelled projects, the revenue is the total received from customer payments
+            pay_stmt = select(CustomerPayment).where(CustomerPayment.project_id == project.id)
+            pay_res = await session.execute(pay_stmt)
+            revised_contract = sum(float(p.amount or 0) for p in pay_res.scalars().all())
+        else:
+            # Additional work
+            add_stmt = select(ProjectAdditionalWork).where(ProjectAdditionalWork.project_id == project.id)
+            add_res = await session.execute(add_stmt)
+            total_additional = sum(float(w.amount or 0) for w in add_res.scalars().all())
+            
+            # Discounts
+            disc_stmt = select(ProjectDiscount).where(ProjectDiscount.project_id == project.id)
+            disc_res = await session.execute(disc_stmt)
+            total_discount = sum(float(d.amount or 0) for d in disc_res.scalars().all())
+            
+            revised_contract = float(project.contract_amount or 0) + total_additional - total_discount
         
         # Spent calculation
         # Vendor Payments
@@ -2068,6 +2077,8 @@ async def get_partner_shares_completed_projects(session: AsyncSession = Depends(
             "project_id": project.id,
             "project_name": project.name,
             "client_name": project.client_name,
+            "project_type": project.project_type,
+            "status": project.status,
             "contract_amount": project.contract_amount,
             "revised_contract": revised_contract,
             "total_spent": total_spent,
