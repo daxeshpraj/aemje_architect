@@ -16,3 +16,4 @@ scratch/
 .gemini/
 *.log
 *.dump
+*.backup
