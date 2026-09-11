@@ -370,7 +370,10 @@ export default function Billing() {
   });
 
   // Calculate variations & summary cards values directly
-  const originalContract = selectedProject ? (selectedProject.original_contract_amount || selectedProject.contract_amount || 0) : 0;
+  const originalContract = selectedProject ? (selectedProject.original_contract_amount ?? selectedProject.contract_amount ?? 0) : 0;
+  const totalScopeAmount = selectedProject
+    ? (selectedProject.total_scope_amount ?? (selectedProject.scopes || []).reduce((sum, s) => sum + Math.abs(s.contract_amount || 0), 0))
+    : 0;
   
   const additionsVal = additionalWorks
     .filter((w) => (w.amount || 0) >= 0)
@@ -381,7 +384,7 @@ export default function Billing() {
     .reduce((sum, w) => sum + Math.abs(w.amount), 0);
 
   const discountsVal = discounts.reduce((sum, d) => sum + d.amount, 0);
-  const revisedProjectValue = originalContract + additionsVal - deductionsVal - discountsVal;
+  const revisedProjectValue = originalContract + additionsVal - deductionsVal - discountsVal - totalScopeAmount;
   const totalReceived = customerPayments.reduce((sum, p) => sum + p.amount, 0);
   const outstandingBalance = revisedProjectValue - totalReceived;
 

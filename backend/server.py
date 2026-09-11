@@ -841,6 +841,7 @@ async def get_project_with_shares(project: Project, session: AsyncSession):
     scope_stmt = select(ProjectScope).where(ProjectScope.project_id == project.id)
     scope_res = await session.execute(scope_stmt)
     scopes = scope_res.scalars().all()
+    total_scope_amount = sum(abs(float(s.contract_amount or 0)) for s in scopes)
     
     # Get Additional Works
     add_work_stmt = select(ProjectAdditionalWork).where(ProjectAdditionalWork.project_id == project.id)
@@ -858,7 +859,10 @@ async def get_project_with_shares(project: Project, session: AsyncSession):
     project_dict["partner_shares"] = [s.model_dump() for s in shares]
     project_dict["scopes"] = [s.model_dump() for s in scopes]
     project_dict["original_contract_amount"] = project.contract_amount
-    project_dict["contract_amount"] = (float(project.contract_amount or 0) + total_additional - total_discount) if project.contract_amount is not None else (total_additional - total_discount)
+    project_dict["total_scope_amount"] = total_scope_amount
+    # Bifurcation scopes reduce the effective contract; additional work / discounts adjust further
+    base = float(project.contract_amount or 0)
+    project_dict["contract_amount"] = base + total_additional - total_discount - total_scope_amount
     return project_dict
 
 # Project Routes
@@ -877,7 +881,7 @@ async def create_project(input: ProjectCreate, session: AsyncSession = Depends(g
         session.add(PartnerShare(project_id=project_obj.id, staff_id=share.staff_id, share_percentage=share.share_percentage))
         
     for scope in input.scopes:
-        session.add(ProjectScope(project_id=project_obj.id, name=scope.name, contract_amount=scope.contract_amount))
+        session.add(ProjectScope(project_id=project_obj.id, name=scope.name, contract_amount=abs(float(scope.contract_amount or 0))))
         
     await session.commit()
     await session.refresh(project_obj)
@@ -917,7 +921,7 @@ async def update_project(project_id: str, input: ProjectUpdate, session: AsyncSe
     if input.scopes is not None:
         await session.execute(text(f"DELETE FROM projectscope WHERE project_id = '{project_id}'"))
         for scope in input.scopes:
-            session.add(ProjectScope(project_id=project_id, name=scope.name, contract_amount=scope.contract_amount))
+            session.add(ProjectScope(project_id=project_id, name=scope.name, contract_amount=abs(float(scope.contract_amount or 0))))
             
     await session.commit()
     await session.refresh(project)
@@ -1910,18 +1914,20 @@ async def get_project_analytics(project_id: str, session: AsyncSession = Depends
     scope_stmt = select(ProjectScope).where(ProjectScope.project_id == project_id)
     scope_res = await session.execute(scope_stmt)
     scopes = scope_res.scalars().all()
+    total_scope_amount = sum(abs(float(s.contract_amount or 0)) for s in scopes)
     
     scope_received = []
     for s in scopes:
         pay_stmt = select(CustomerPayment).where(CustomerPayment.scope_id == s.id)
         pay_res = await session.execute(pay_stmt)
         total_scope_received = sum(p.amount for p in pay_res.scalars().all())
+        scope_amt = abs(float(s.contract_amount or 0))
         scope_received.append({
             "id": s.id,
             "name": s.name,
-            "contract_amount": s.contract_amount,
+            "contract_amount": scope_amt,
             "received_amount": total_scope_received,
-            "balance": s.contract_amount - total_scope_received
+            "balance": scope_amt - total_scope_received
         })
 
     # Additional Work
@@ -1937,7 +1943,7 @@ async def get_project_analytics(project_id: str, session: AsyncSession = Depends
     total_discount = sum(d.amount for d in discounts)
 
     contract_amount = float(project.contract_amount or 0)
-    revised_contract_amount = contract_amount + total_additional_work - total_discount
+    revised_contract_amount = contract_amount + total_additional_work - total_discount - total_scope_amount
     total_spent = total_vendor_paid + total_staff_paid + total_loose_paid
     profit = total_received - total_spent
     
@@ -1945,6 +1951,7 @@ async def get_project_analytics(project_id: str, session: AsyncSession = Depends
         "contract_amount": contract_amount,
         "total_additional_work": total_additional_work,
         "total_discount": total_discount,
+        "total_scope_amount": total_scope_amount,
         "revised_contract_amount": revised_contract_amount,
         "total_received": total_received,
         "total_vendor_paid": total_vendor_paid,
@@ -2026,8 +2033,13 @@ async def get_partner_shares_completed_projects(session: AsyncSession = Depends(
             disc_stmt = select(ProjectDiscount).where(ProjectDiscount.project_id == project.id)
             disc_res = await session.execute(disc_stmt)
             total_discount = sum(float(d.amount or 0) for d in disc_res.scalars().all())
+
+            # Scope bifurcation
+            scope_stmt = select(ProjectScope).where(ProjectScope.project_id == project.id)
+            scope_res = await session.execute(scope_stmt)
+            total_scope_amount = sum(abs(float(s.contract_amount or 0)) for s in scope_res.scalars().all())
             
-            revised_contract = float(project.contract_amount or 0) + total_additional - total_discount
+            revised_contract = float(project.contract_amount or 0) + total_additional - total_discount - total_scope_amount
         
         # Spent calculation
         # Vendor Payments
@@ -2410,7 +2422,7 @@ async def get_project_ledger(project_id: str, session: AsyncSession = Depends(ge
                 balance -= item["amount"]
             item["balance"] = balance
             
-        # 7. Vendor Specific Summary
+        # 7. Vendor Specific Summary (+ scope bifurcation rows for Agency Ledger)
         vendor_sum = []
         for v_id, v_name in vendor_list.items():
             try:
@@ -2423,14 +2435,41 @@ async def get_project_ledger(project_id: str, session: AsyncSession = Depends(ge
                         "vendor_name": v_name,
                         "contract_amount": c_amt,
                         "total_paid": float(paid),
-                        "remaining": float(c_amt - paid)
+                        "remaining": float(c_amt - paid),
+                        "source_type": "vendor"
                     })
             except Exception as ex:
                 logging.error(f"Error processing vendor summary for {v_name}: {ex}")
 
+        # Scope bifurcation amounts reduce effective contract and appear in Agency Ledger
+        scope_stmt = select(ProjectScope).where(ProjectScope.project_id == project_id)
+        scopes = (await session.execute(scope_stmt)).scalars().all()
+        total_scope_amount = sum(abs(float(s.contract_amount or 0)) for s in scopes)
+
+        for s in scopes:
+            try:
+                scope_amt = abs(float(s.contract_amount or 0))
+                scope_paid = sum(
+                    float(getattr(p, 'amount', 0) or 0)
+                    for p in customer_payments
+                    if str(getattr(p, 'scope_id', '') or '') == str(s.id)
+                )
+                vendor_sum.append({
+                    "vendor_id": f"scope:{s.id}",
+                    "vendor_name": s.name,
+                    "contract_amount": scope_amt,
+                    "total_paid": float(scope_paid),
+                    "remaining": float(scope_amt - scope_paid),
+                    "source_type": "scope",
+                    "scope_id": s.id
+                })
+            except Exception as ex:
+                logging.error(f"Error processing scope summary for {getattr(s, 'name', 'unknown')}: {ex}")
+
         total_received = float(sum((getattr(p, 'amount', 0) or 0) for p in customer_payments))
         total_spent = float(sum((getattr(p, 'amount', 0) or 0) for p in vendor_payments) + sum((getattr(t, 'amount', 0) or 0) for t in staff_transactions) + sum((getattr(e, 'amount', 0) or 0) for e in loose_expenses))
-        revised_contract = float(getattr(project, 'contract_amount', 0) or 0) + total_additional - total_discount
+        original_contract = float(getattr(project, 'contract_amount', 0) or 0)
+        revised_contract = original_contract + total_additional - total_discount - total_scope_amount
         project_profit = revised_contract - total_spent
 
         return jsonable_encoder({
@@ -2438,13 +2477,17 @@ async def get_project_ledger(project_id: str, session: AsyncSession = Depends(ge
                 "id": project.id,
                 "name": project.name,
                 "client_name": project.client_name,
-                "original_contract_amount": float(getattr(project, 'contract_amount', 0) or 0),
+                "original_contract_amount": original_contract,
+                "total_scope_amount": total_scope_amount,
                 "contract_amount": revised_contract
             },
             "ledger": ledger[::-1], 
             "vendor_summary": vendor_sum,
+            "scopes": [{"id": s.id, "name": s.name, "contract_amount": abs(float(s.contract_amount or 0))} for s in scopes],
             "summary": {
                 "contract_value": revised_contract,
+                "original_contract_amount": original_contract,
+                "total_scope_amount": total_scope_amount,
                 "total_received": total_received,
                 "total_spent": total_spent,
                 "total_discount": total_discount,

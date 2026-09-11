@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import axios from "axios";
 import { toast } from "sonner";
 import { X, Plus, Trash2 } from "lucide-react";
@@ -36,7 +36,11 @@ const ProjectModal = ({ project, onClose }) => {
       });
       
       if (project.scopes && project.scopes.length > 0) {
-        setScopes(project.scopes.map(s => ({ name: s.name, amount: s.contract_amount.toString(), enabled: true })));
+        setScopes(project.scopes.map(s => ({
+          name: s.name,
+          amount: Math.abs(parseFloat(s.contract_amount) || 0).toString(),
+          enabled: true
+        })));
       } else {
         setScopes(DEFAULT_SCOPES.map(name => ({ name, amount: "", enabled: false })));
       }
@@ -44,6 +48,18 @@ const ProjectModal = ({ project, onClose }) => {
       setScopes(DEFAULT_SCOPES.map(name => ({ name, amount: "", enabled: false })));
     }
   }, [project]);
+
+  const totalScopeAmount = useMemo(() => {
+    return scopes
+      .filter(s => s.enabled)
+      .reduce((sum, s) => sum + (Math.abs(parseFloat(s.amount)) || 0), 0);
+  }, [scopes]);
+
+  const originalContract = parseFloat(formData.contract_amount) || 0;
+  const netAfterScopes = originalContract - totalScopeAmount;
+
+  const formatCurrency = (amount) =>
+    new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 }).format(amount || 0);
 
   const handleStatusChange = (newStatus) => {
     let newEndDate = formData.end_date;
@@ -86,7 +102,7 @@ const ProjectModal = ({ project, onClose }) => {
 
       const activeScopes = scopes.filter(s => s.enabled).map(s => ({
           name: s.name,
-          contract_amount: parseFloat(s.amount) || 0
+          contract_amount: Math.abs(parseFloat(s.amount) || 0)
       }));
 
       const payload = {
@@ -150,14 +166,23 @@ const ProjectModal = ({ project, onClose }) => {
                 </div>
                 <div>
                   <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Total Contract (₹)</label>
-                  <input type="number" step="0.01" value={formData.contract_amount} onChange={(e) => setFormData({ ...formData, contract_amount: e.target.value })} className="w-full px-4 py-2 bg-gray-50 border border-gray-200 rounded-lg text-sm font-bold text-slate-900" />
+                  <input type="number" step="0.01" min="0" value={formData.contract_amount} onChange={(e) => setFormData({ ...formData, contract_amount: e.target.value })} className="w-full px-4 py-2 bg-gray-50 border border-gray-200 rounded-lg text-sm font-bold text-slate-900" />
+                  {totalScopeAmount > 0 && (
+                    <p className="text-[11px] mt-1.5 text-slate-600">
+                      After scopes: <span className={`font-bold ${netAfterScopes < 0 ? "text-red-600" : "text-slate-900"}`}>{formatCurrency(netAfterScopes)}</span>
+                      <span className="text-gray-400"> (−{formatCurrency(totalScopeAmount)})</span>
+                    </p>
+                  )}
                 </div>
              </div>
           </div>
 
           <div className="space-y-4">
             <div className="flex justify-between items-center">
-               <h3 className="text-sm font-bold text-gray-400 uppercase tracking-wider">Project Bifurcation (Scopes)</h3>
+               <div>
+                 <h3 className="text-sm font-bold text-gray-400 uppercase tracking-wider">Project Bifurcation (Scopes)</h3>
+                 <p className="text-[11px] text-gray-400 mt-0.5">Amounts deduct from Total Contract and appear in Agency Ledger under the scope name (no agency mapping)</p>
+               </div>
                <button type="button" onClick={addCustomScope} className="text-xs flex items-center gap-1 text-slate-900 hover:underline font-bold">
                  <Plus className="w-3 h-3" /> Add Custom Scope
                </button>
@@ -178,7 +203,9 @@ const ProjectModal = ({ project, onClose }) => {
                     <div className="flex items-center gap-2">
                        <span className="text-gray-400 text-xs">₹</span>
                        <input 
-                         type="number" 
+                         type="number"
+                         min="0"
+                         step="0.01"
                          placeholder="Amount" 
                          value={scope.amount} 
                          onChange={(e) => updateScopeAmount(index, e.target.value)}
@@ -192,6 +219,12 @@ const ProjectModal = ({ project, onClose }) => {
                 </div>
               ))}
               {scopes.length === 0 && <p className="text-xs text-center text-gray-400 italic">No scopes defined.</p>}
+              {totalScopeAmount > 0 && (
+                <div className="flex justify-between items-center pt-2 border-t border-gray-200 text-xs font-semibold">
+                  <span className="text-gray-500 uppercase tracking-wider">Total Bifurcated</span>
+                  <span className="text-red-600">− {formatCurrency(totalScopeAmount)}</span>
+                </div>
+              )}
             </div>
           </div>
 

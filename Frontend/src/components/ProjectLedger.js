@@ -132,12 +132,29 @@ const ProjectLedger = ({ project, onBack, onUpdate }) => {
     const metadata = [
       `"Project Name:", "${(ledgerData.project?.name || project.name).replace(/"/g, '""')}"`,
       `"Client Name:", "${(ledgerData.project?.client_name || project.client_name).replace(/"/g, '""')}"`,
-      `"Total Contract Value:", "${ledgerData.project?.contract_amount || project.contract_amount}"`,
+      `"Original Contract Value:", "${ledgerData.project?.original_contract_amount ?? project.original_contract_amount ?? project.contract_amount}"`,
+      `"Revised Contract Value:", "${ledgerData.project?.contract_amount || project.contract_amount}"`,
+      `"Total Scope Bifurcation:", "${ledgerData.project?.total_scope_amount || 0}"`,
       `"Total Received:", "${ledgerData.summary?.total_received || 0}"`,
       `"Total Spent:", "${ledgerData.summary?.total_spent || 0}"`,
       `"Net Project Profit:", "${ledgerData.summary?.net_balance || 0}"`,
       "" // Empty line separating metadata from table
     ];
+
+    const agencyHeaders = ["Agency Ledger Name", "Type", "Contract Amt", "Paid Till Date", "Remaining", "Status"];
+    const agencyRows = (ledgerData.vendor_summary || []).map((v) => {
+      const isScope = v.source_type === "scope" || String(v.vendor_id || "").startsWith("scope:");
+      const remaining = v.remaining ?? ((v.contract_amount || 0) - (v.total_paid || 0));
+      const status = remaining <= 0 && (v.contract_amount || 0) > 0 ? "PAID" : "PENDING";
+      return [
+        `"${(v.vendor_name || "").replace(/"/g, '""')}"`,
+        isScope ? "Scope" : "Vendor",
+        v.contract_amount || 0,
+        v.total_paid || 0,
+        remaining,
+        status
+      ].join(",");
+    });
 
     const headers = ["Date", "Particulars", "Category", "Type", "Amount", "Reference", "Running Balance"];
     const rows = filteredLedger.map(item => [
@@ -152,6 +169,7 @@ const ProjectLedger = ({ project, onBack, onUpdate }) => {
 
     const csvContent = [
       ...metadata,
+      ...(agencyRows.length > 0 ? [agencyHeaders.join(","), ...agencyRows, ""] : []),
       headers.join(","),
       ...rows.map(e => e.join(","))
     ].join("\n");
@@ -215,15 +233,29 @@ const ProjectLedger = ({ project, onBack, onUpdate }) => {
       </div>
 
       {/* Summary Cards */}
-      <div className={`grid grid-cols-1 sm:grid-cols-2 ${(ledgerData.summary?.total_discount || 0) > 0 ? "lg:grid-cols-5" : "lg:grid-cols-4"} gap-6`}>
+      <div className={`grid grid-cols-1 sm:grid-cols-2 ${(ledgerData.summary?.total_discount || 0) > 0 ? "lg:grid-cols-6" : "lg:grid-cols-5"} gap-6`}>
         <div className="bg-white dark:bg-gray-900 p-6 rounded-xl border border-gray-200 dark:border-gray-800 shadow-sm">
           <div className="flex items-center justify-between">
             <div>
-              <p className="text-xs font-semibold text-gray-500 uppercase tracking-wider">Contract Value</p>
-              <p className="text-2xl font-bold text-slate-800 dark:text-slate-100 mt-1">{formatCurrency(ledgerData.project?.contract_amount || 0)}</p>
+              <p className="text-xs font-semibold text-gray-500 uppercase tracking-wider">Original Contract</p>
+              <p className="text-2xl font-bold text-slate-800 dark:text-slate-100 mt-1">{formatCurrency(ledgerData.project?.original_contract_amount ?? ledgerData.summary?.original_contract_amount ?? 0)}</p>
             </div>
             <div className="w-12 h-12 bg-slate-50 dark:bg-slate-900/20 rounded-lg flex items-center justify-center">
               <BookOpen className="w-6 h-6 text-slate-600" />
+            </div>
+          </div>
+        </div>
+        <div className="bg-white dark:bg-gray-900 p-6 rounded-xl border border-indigo-100 dark:border-indigo-900 shadow-sm">
+          <div className="flex items-center justify-between">
+            <div>
+              <p className="text-xs font-semibold text-indigo-600 uppercase tracking-wider">Revised Contract</p>
+              <p className="text-2xl font-bold text-indigo-700 dark:text-indigo-300 mt-1">{formatCurrency(ledgerData.project?.contract_amount || 0)}</p>
+              {(ledgerData.project?.total_scope_amount || 0) > 0 && (
+                <p className="text-[10px] text-gray-400 mt-1">Scopes −{formatCurrency(ledgerData.project.total_scope_amount)}</p>
+              )}
+            </div>
+            <div className="w-12 h-12 bg-indigo-50 dark:bg-indigo-900/20 rounded-lg flex items-center justify-center">
+              <BookOpen className="w-6 h-6 text-indigo-600" />
             </div>
           </div>
         </div>
@@ -329,13 +361,16 @@ const ProjectLedger = ({ project, onBack, onUpdate }) => {
         </div>
       </div>
 
-      {/* Agency Ledger (Vendor Summary) */}
+      {/* Agency Ledger (Vendor Summary + Scope Bifurcation) */}
       <div className="bg-white dark:bg-gray-900 rounded-xl shadow-sm border border-gray-200 dark:border-gray-800 p-6">
         <div className="flex items-center justify-between mb-4">
-          <h2 className="text-lg font-bold text-gray-900 dark:text-white flex items-center gap-2">
-            <Wallet className="w-5 h-5 text-slate-900" />
-            Agency Ledger (Project-wise)
-          </h2>
+          <div>
+            <h2 className="text-lg font-bold text-gray-900 dark:text-white flex items-center gap-2">
+              <Wallet className="w-5 h-5 text-slate-900" />
+              Agency Ledger (Project-wise)
+            </h2>
+            <p className="text-xs text-gray-500 mt-0.5">Vendor contracts plus project bifurcation scopes (scopes deduct from Total Contract)</p>
+          </div>
           <button 
             onClick={() => setIsContractModalOpen(true)}
             className="flex items-center gap-2 text-sm font-semibold text-slate-900 hover:text-slate-700 bg-slate-50 px-3 py-1.5 rounded-lg border border-slate-200"
@@ -347,7 +382,7 @@ const ProjectLedger = ({ project, onBack, onUpdate }) => {
           <table className="min-w-full divide-y divide-gray-200 dark:divide-gray-800">
             <thead className="bg-gray-50/50 dark:bg-gray-800/50">
               <tr>
-                <th className="px-6 py-3 text-left text-xs font-semibold text-gray-500 uppercase">Vendor Name</th>
+                <th className="px-6 py-3 text-left text-xs font-semibold text-gray-500 uppercase">Name</th>
                 <th className="px-6 py-3 text-right text-xs font-semibold text-gray-500 uppercase">Contract Amt</th>
                 <th className="px-6 py-3 text-right text-xs font-semibold text-gray-500 uppercase">Paid Till Date</th>
                 <th className="px-6 py-3 text-right text-xs font-semibold text-gray-500 uppercase">Remaining</th>
@@ -355,25 +390,37 @@ const ProjectLedger = ({ project, onBack, onUpdate }) => {
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-200 dark:divide-gray-800">
-              {ledgerData.vendor_summary?.map((v) => (
-                <tr key={v.vendor_id} className="hover:bg-gray-50/50">
-                  <td className="px-6 py-4 text-sm font-medium text-gray-900">{v.vendor_name}</td>
-                  <td className="px-6 py-4 text-sm text-right text-gray-900 font-bold">{formatCurrency(v.contract_amount)}</td>
-                  <td className="px-6 py-4 text-sm text-right text-green-600 font-semibold">{formatCurrency(v.total_paid)}</td>
-                  <td className={`px-6 py-4 text-sm text-right font-bold ${v.remaining > 0 ? 'text-orange-600' : 'text-slate-900'}`}>
-                    {formatCurrency(v.remaining)}
-                  </td>
-                  <td className="px-6 py-4 text-center">
-                    <span className={`px-2 py-0.5 text-[10px] font-bold rounded-full ${v.remaining <= 0 && v.contract_amount > 0 ? 'bg-green-100 text-green-700' : 'bg-orange-100 text-orange-700'}`}>
-                      {v.remaining <= 0 && v.contract_amount > 0 ? 'PAID' : 'PENDING'}
-                    </span>
-                  </td>
-                </tr>
-              ))}
+              {ledgerData.vendor_summary?.map((v) => {
+                const isScope = v.source_type === "scope" || String(v.vendor_id || "").startsWith("scope:");
+                return (
+                  <tr key={v.vendor_id} className={`hover:bg-gray-50/50 ${isScope ? "bg-indigo-50/30" : ""}`}>
+                    <td className="px-6 py-4 text-sm font-medium text-gray-900">
+                      <div className="flex items-center gap-2">
+                        <span>{v.vendor_name}</span>
+                        {isScope && (
+                          <span className="px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider rounded bg-indigo-100 text-indigo-700">
+                            Scope
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="px-6 py-4 text-sm text-right text-gray-900 font-bold">{formatCurrency(v.contract_amount)}</td>
+                    <td className="px-6 py-4 text-sm text-right text-green-600 font-semibold">{formatCurrency(v.total_paid)}</td>
+                    <td className={`px-6 py-4 text-sm text-right font-bold ${v.remaining > 0 ? 'text-orange-600' : 'text-slate-900'}`}>
+                      {formatCurrency(v.remaining)}
+                    </td>
+                    <td className="px-6 py-4 text-center">
+                      <span className={`px-2 py-0.5 text-[10px] font-bold rounded-full ${v.remaining <= 0 && v.contract_amount > 0 ? 'bg-green-100 text-green-700' : 'bg-orange-100 text-orange-700'}`}>
+                        {v.remaining <= 0 && v.contract_amount > 0 ? 'PAID' : 'PENDING'}
+                      </span>
+                    </td>
+                  </tr>
+                );
+              })}
               {(!ledgerData.vendor_summary || ledgerData.vendor_summary.length === 0) && (
                 <tr>
                   <td colSpan="5" className="px-6 py-8 text-center text-gray-500 text-sm italic">
-                    No vendor contracts or payments found for this project.
+                    No agency contracts, scopes, or payments found for this project.
                   </td>
                 </tr>
               )}
@@ -546,7 +593,9 @@ const ProjectLedger = ({ project, onBack, onUpdate }) => {
         <VendorContractModal 
           projectId={project.id} 
           vendors={vendors} 
-          existingContracts={ledgerData.vendor_summary}
+          existingContracts={(ledgerData.vendor_summary || []).filter(
+            (v) => v.source_type !== "scope" && !String(v.vendor_id || "").startsWith("scope:")
+          )}
           onClose={() => {
             setIsContractModalOpen(false);
             fetchLedger();

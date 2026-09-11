@@ -642,6 +642,15 @@ export const generateProjectLedgerPDF = (project, ledgerData, filteredLedger) =>
   const doc = new jsPDF();
   addHeader(doc, "Project Detailed Ledger");
 
+  const originalContract =
+    ledgerData.project?.original_contract_amount ??
+    ledgerData.summary?.original_contract_amount ??
+    project.original_contract_amount ??
+    project.contract_amount ??
+    0;
+  const revisedContract = ledgerData.project?.contract_amount ?? project.contract_amount ?? 0;
+  const totalScopeAmount = ledgerData.project?.total_scope_amount ?? ledgerData.summary?.total_scope_amount ?? 0;
+
   let y = 50;
   doc.setFontSize(14);
   doc.setFont("helvetica", "bold");
@@ -651,67 +660,125 @@ export const generateProjectLedgerPDF = (project, ledgerData, filteredLedger) =>
   doc.setFont("helvetica", "normal");
   doc.text(`Client: ${project.client_name}`, 14, y);
   y += 5;
-  doc.text(`Total Contract Value: ${formatCurrency(ledgerData.project?.contract_amount || project.contract_amount)}`, 14, y);
+  doc.text(`Original Contract Value: ${formatCurrency(originalContract)}`, 14, y);
+  y += 5;
+  doc.text(
+    `Revised Contract Value: ${formatCurrency(revisedContract)}${totalScopeAmount > 0 ? ` (Scopes −${formatCurrency(totalScopeAmount)})` : ""}`,
+    14,
+    y
+  );
   y += 5;
   doc.text(`Date Range: ${formatDate(new Date())}`, 14, y);
   y += 10;
 
   // Summary Grid
   const summaryX = 14;
-  const colWidth = 36.4;
+  const colWidth = 30.5;
   
-  // Contract Value
+  // Original Contract
   doc.setFillColor(241, 245, 249);
   doc.rect(summaryX, y, colWidth - 2, 20, "F");
   doc.setFont("helvetica", "bold");
-  doc.setFontSize(8);
+  doc.setFontSize(7);
   doc.setTextColor(71, 85, 105);
-  doc.text("Contract Value", summaryX + 3, y + 7);
-  doc.setFontSize(9);
-  doc.text(formatCurrency(ledgerData.project?.contract_amount || project.contract_amount), summaryX + 3, y + 15);
+  doc.text("Original Contract", summaryX + 2, y + 7);
+  doc.setFontSize(8);
+  doc.text(formatCurrency(originalContract), summaryX + 2, y + 15);
+
+  // Revised Contract
+  doc.setFillColor(238, 242, 255);
+  doc.rect(summaryX + colWidth, y, colWidth - 2, 20, "F");
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(7);
+  doc.setTextColor(67, 56, 202);
+  doc.text("Revised Contract", summaryX + colWidth + 2, y + 7);
+  doc.setFontSize(8);
+  doc.text(formatCurrency(revisedContract), summaryX + colWidth + 2, y + 15);
 
   // Received
   doc.setFillColor(240, 253, 244);
-  doc.rect(summaryX + colWidth, y, colWidth - 2, 20, "F");
+  doc.rect(summaryX + colWidth * 2, y, colWidth - 2, 20, "F");
   doc.setFont("helvetica", "bold");
-  doc.setFontSize(8);
+  doc.setFontSize(7);
   doc.setTextColor(22, 163, 74);
-  doc.text("Total Received", summaryX + colWidth + 3, y + 7);
-  doc.setFontSize(9);
-  doc.text(formatCurrency(ledgerData.summary.total_received), summaryX + colWidth + 3, y + 15);
+  doc.text("Total Received", summaryX + colWidth * 2 + 2, y + 7);
+  doc.setFontSize(8);
+  doc.text(formatCurrency(ledgerData.summary.total_received), summaryX + colWidth * 2 + 2, y + 15);
 
   // Spent
   doc.setFillColor(254, 242, 242);
-  doc.rect(summaryX + colWidth * 2, y, colWidth - 2, 20, "F");
+  doc.rect(summaryX + colWidth * 3, y, colWidth - 2, 20, "F");
   doc.setFont("helvetica", "bold");
-  doc.setFontSize(8);
+  doc.setFontSize(7);
   doc.setTextColor(220, 38, 38);
-  doc.text("Total Spent", summaryX + colWidth * 2 + 3, y + 7);
-  doc.setFontSize(9);
-  doc.text(formatCurrency(ledgerData.summary.total_spent), summaryX + colWidth * 2 + 3, y + 15);
+  doc.text("Total Spent", summaryX + colWidth * 3 + 2, y + 7);
+  doc.setFontSize(8);
+  doc.text(formatCurrency(ledgerData.summary.total_spent), summaryX + colWidth * 3 + 2, y + 15);
 
   // Discount Given
   doc.setFillColor(255, 251, 235);
-  doc.rect(summaryX + colWidth * 3, y, colWidth - 2, 20, "F");
+  doc.rect(summaryX + colWidth * 4, y, colWidth - 2, 20, "F");
   doc.setFont("helvetica", "bold");
-  doc.setFontSize(8);
+  doc.setFontSize(7);
   doc.setTextColor(180, 83, 9);
-  doc.text("Discount Given", summaryX + colWidth * 3 + 3, y + 7);
-  doc.setFontSize(9);
-  doc.text(formatCurrency(ledgerData.summary.total_discount || 0), summaryX + colWidth * 3 + 3, y + 15);
+  doc.text("Discount Given", summaryX + colWidth * 4 + 2, y + 7);
+  doc.setFontSize(8);
+  doc.text(formatCurrency(ledgerData.summary.total_discount || 0), summaryX + colWidth * 4 + 2, y + 15);
 
   // Net Profit
   doc.setFillColor(239, 246, 255);
-  doc.rect(summaryX + colWidth * 4, y, colWidth - 2, 20, "F");
+  doc.rect(summaryX + colWidth * 5, y, colWidth - 2, 20, "F");
   doc.setFont("helvetica", "bold");
-  doc.setFontSize(8);
+  doc.setFontSize(7);
   doc.setTextColor(30, 64, 175);
-  doc.text("Net Profit", summaryX + colWidth * 4 + 3, y + 7);
-  doc.setFontSize(9);
-  doc.text(formatCurrency(ledgerData.summary.net_balance), summaryX + colWidth * 4 + 3, y + 15);
+  doc.text("Net Profit", summaryX + colWidth * 5 + 2, y + 7);
+  doc.setFontSize(8);
+  doc.text(formatCurrency(ledgerData.summary.net_balance), summaryX + colWidth * 5 + 2, y + 15);
 
   y += 30;
   doc.setTextColor(0, 0, 0);
+
+  const agencyRows = ledgerData.vendor_summary || [];
+  if (agencyRows.length > 0) {
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(11);
+    doc.text("Agency Ledger (Project-wise)", 14, y);
+    y += 4;
+
+    autoTable(doc, {
+      startY: y,
+      head: [["Name", "Type", "Contract Amt", "Paid Till Date", "Remaining", "Status"]],
+      body: agencyRows.map((v) => {
+        const isScope = v.source_type === "scope" || String(v.vendor_id || "").startsWith("scope:");
+        const remaining = v.remaining ?? ((v.contract_amount || 0) - (v.total_paid || 0));
+        const status = remaining <= 0 && (v.contract_amount || 0) > 0 ? "PAID" : "PENDING";
+        return [
+          v.vendor_name,
+          isScope ? "Scope" : "Vendor",
+          formatCurrency(v.contract_amount || 0),
+          formatCurrency(v.total_paid || 0),
+          formatCurrency(remaining),
+          status,
+        ];
+      }),
+      theme: "striped",
+      headStyles: { fillColor: [15, 23, 42], fontSize: 9, fontStyle: "bold" },
+      styles: { fontSize: 8, cellPadding: 2.5 },
+      columnStyles: {
+        2: { halign: "right" },
+        3: { halign: "right", textColor: [22, 163, 74] },
+        4: { halign: "right" },
+        5: { halign: "center" },
+      },
+    });
+    y = doc.lastAutoTable.finalY + 10;
+  }
+
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(11);
+  doc.setTextColor(0, 0, 0);
+  doc.text("Project Transactions Ledger", 14, y);
+  y += 4;
 
   autoTable(doc, {
     startY: y,
@@ -1231,12 +1298,13 @@ export const generateScopeAndPaymentDetailsPDF = (project, additionalWorks, cust
   addHeader(doc, "Scope & Payment Details Statement");
 
   const originalContract = project.original_contract_amount !== undefined ? project.original_contract_amount : (project.contract_amount || 0);
+  const totalScopeAmount = project.total_scope_amount ?? (project.scopes || []).reduce((sum, s) => sum + Math.abs(s.contract_amount || 0), 0);
   const additions = additionalWorks.filter((item) => (item.amount || 0) >= 0);
   const deductions = additionalWorks.filter((item) => (item.amount || 0) < 0);
 
   const totalAdditions = additions.reduce((sum, item) => sum + item.amount, 0);
   const totalDeductions = deductions.reduce((sum, item) => sum + Math.abs(item.amount), 0);
-  const revisedTotalProjectValue = originalContract + totalAdditions - totalDeductions;
+  const revisedTotalProjectValue = originalContract + totalAdditions - totalDeductions - totalScopeAmount;
 
   const totalReceived = customerPayments.reduce((sum, p) => sum + p.amount, 0);
   const outstandingBalance = revisedTotalProjectValue - totalReceived;
@@ -1248,7 +1316,7 @@ export const generateScopeAndPaymentDetailsPDF = (project, additionalWorks, cust
   y += 6;
   doc.setFontSize(10);
   doc.setFont("helvetica", "normal");
-  doc.text(`Client: ${project.client_name} | Given Estimate Amount: ${formatCurrency(originalContract)}`, 14, y);
+  doc.text(`Client: ${project.client_name} | Original Contract: ${formatCurrency(originalContract)}`, 14, y);
   y += 5;
   doc.text(`Date: ${formatDate(new Date())}`, 14, y);
   y += 10;
@@ -1382,7 +1450,7 @@ export const generateScopeAndPaymentDetailsPDF = (project, additionalWorks, cust
   }
 
   doc.setFillColor(243, 244, 246);
-  doc.rect(14, y, 182, 58, "F");
+  doc.rect(14, y, 182, 66, "F");
   
   doc.setFontSize(11);
   doc.setFont("helvetica", "bold");
@@ -1391,7 +1459,7 @@ export const generateScopeAndPaymentDetailsPDF = (project, additionalWorks, cust
 
   doc.setFont("helvetica", "normal");
   doc.setFontSize(10);
-  doc.text("Given Estimate Amount:", 18, y + 15);
+  doc.text("Original Contract Amount:", 18, y + 15);
   doc.setFont("helvetica", "bold");
   doc.text(formatCurrency(originalContract), 140, y + 15);
 
@@ -1407,31 +1475,37 @@ export const generateScopeAndPaymentDetailsPDF = (project, additionalWorks, cust
   doc.setFont("helvetica", "bold");
   doc.text(formatCurrency(totalDeductions), 140, y + 27);
 
+  doc.setFont("helvetica", "normal");
+  doc.setTextColor(15, 23, 42);
+  doc.text("Project Bifurcation / Scopes (-):", 18, y + 33);
+  doc.setFont("helvetica", "bold");
+  doc.text(formatCurrency(totalScopeAmount), 140, y + 33);
+
   // Highlight box for Revised Total Project Value
   doc.setFillColor(254, 243, 199); // Amber-100 highlight background
-  doc.rect(16, y + 31, 178, 7, "F");
+  doc.rect(16, y + 37, 178, 7, "F");
 
   doc.setFont("helvetica", "bold");
   doc.setTextColor(180, 83, 9); // Amber-800 color text
-  doc.text("Revised Total Project Value:", 18, y + 36);
-  doc.text(formatCurrency(revisedTotalProjectValue), 140, y + 36);
+  doc.text("Revised Total Project Value:", 18, y + 42);
+  doc.text(formatCurrency(revisedTotalProjectValue), 140, y + 42);
 
   // Less total received & outstanding
   doc.setFont("helvetica", "normal");
   doc.setTextColor(15, 23, 42);
-  doc.text("Less: Total Customer Payments Received:", 18, y + 44);
+  doc.text("Less: Total Customer Payments Received:", 18, y + 50);
   doc.setFont("helvetica", "bold");
-  doc.text(formatCurrency(totalReceived), 140, y + 44);
+  doc.text(formatCurrency(totalReceived), 140, y + 50);
 
   // Highlight box for Balance Outstanding
   doc.setFillColor(219, 234, 254); // Light Blue highlight background (not dark)
-  doc.rect(16, y + 49, 178, 7.5, "F");
+  doc.rect(16, y + 55, 178, 7.5, "F");
 
   doc.setFont("helvetica", "bold");
-  doc.setFontSize(11); // Increased from 10 to make it larger than other summary lines
+  doc.setFontSize(11);
   doc.setTextColor(30, 64, 175); // Blue-800 color text
-  doc.text("Balance Outstanding:", 18, y + 54.5);
-  doc.text(formatCurrency(outstandingBalance), 140, y + 54.5);
+  doc.text("Balance Outstanding:", 18, y + 60.5);
+  doc.text(formatCurrency(outstandingBalance), 140, y + 60.5);
 
   addFooter(doc);
   doc.save(`${project.name.replace(/\s+/g, "_")}_Scope_and_Payments_Statement.pdf`);
@@ -1442,13 +1516,14 @@ export const generateBillingInvoicePDF = (project, additionalWorks, customerPaym
   addHeader(doc, "Project Billing Invoice & Statement");
 
   const originalContract = project.original_contract_amount !== undefined ? project.original_contract_amount : (project.contract_amount || 0);
+  const totalScopeAmount = project.total_scope_amount ?? (project.scopes || []).reduce((sum, s) => sum + Math.abs(s.contract_amount || 0), 0);
   const additions = additionalWorks.filter((item) => (item.amount || 0) >= 0);
   const deductions = additionalWorks.filter((item) => (item.amount || 0) < 0);
 
   const totalAdditions = additions.reduce((sum, item) => sum + item.amount, 0);
   const totalDeductions = deductions.reduce((sum, item) => sum + Math.abs(item.amount), 0);
   const totalDiscounts = discounts.reduce((sum, item) => sum + item.amount, 0);
-  const revisedTotalProjectValue = originalContract + totalAdditions - totalDeductions - totalDiscounts;
+  const revisedTotalProjectValue = originalContract + totalAdditions - totalDeductions - totalDiscounts - totalScopeAmount;
 
   const totalReceived = customerPayments.reduce((sum, p) => sum + p.amount, 0);
   const outstandingBalance = revisedTotalProjectValue - totalReceived;
@@ -1460,7 +1535,7 @@ export const generateBillingInvoicePDF = (project, additionalWorks, customerPaym
   y += 6;
   doc.setFontSize(10);
   doc.setFont("helvetica", "normal");
-  doc.text(`Client: ${project.client_name} | Given Estimate Amount: ${formatCurrency(originalContract)}`, 14, y);
+  doc.text(`Client: ${project.client_name} | Original Contract: ${formatCurrency(originalContract)}`, 14, y);
   y += 5;
   doc.text(`Date: ${formatDate(new Date())}`, 14, y);
   y += 10;
@@ -1629,7 +1704,8 @@ export const generateBillingInvoicePDF = (project, additionalWorks, customerPaym
   }
 
   const hasDiscount = totalDiscounts > 0;
-  const boxHeight = hasDiscount ? 64 : 58;
+  const hasScopes = totalScopeAmount > 0;
+  const boxHeight = 58 + (hasDiscount ? 6 : 0) + (hasScopes ? 6 : 0);
   doc.setFillColor(243, 244, 246);
   doc.rect(14, y, 182, boxHeight, "F");
   
@@ -1640,7 +1716,7 @@ export const generateBillingInvoicePDF = (project, additionalWorks, customerPaym
 
   doc.setFont("helvetica", "normal");
   doc.setFontSize(10);
-  doc.text("Given Estimate Amount:", 18, y + 15);
+  doc.text("Original Contract Amount:", 18, y + 15);
   doc.setFont("helvetica", "bold");
   doc.text(formatCurrency(originalContract), 140, y + 15);
 
@@ -1656,12 +1732,20 @@ export const generateBillingInvoicePDF = (project, additionalWorks, customerPaym
 
   let currentYOffset = 27;
 
+  if (hasScopes) {
+    doc.setFont("helvetica", "normal");
+    doc.text("Project Bifurcation / Scopes (-):", 18, y + currentYOffset + 6);
+    doc.setFont("helvetica", "bold");
+    doc.text(formatCurrency(totalScopeAmount), 140, y + currentYOffset + 6);
+    currentYOffset += 6;
+  }
+
   if (hasDiscount) {
     doc.setFont("helvetica", "normal");
-    doc.text("Total Discount Amount (-):", 18, y + 33);
+    doc.text("Total Discount Amount (-):", 18, y + currentYOffset + 6);
     doc.setFont("helvetica", "bold");
-    doc.text(formatCurrency(totalDiscounts), 140, y + 33);
-    currentYOffset = 33;
+    doc.text(formatCurrency(totalDiscounts), 140, y + currentYOffset + 6);
+    currentYOffset += 6;
   }
 
   // Highlight box for Revised Total Project Value

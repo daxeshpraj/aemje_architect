@@ -60,7 +60,7 @@ const ProjectDetailsModal = ({ project, onClose }) => {
           ) : analytics ? (
             <>
               {/* Financial Summary Cards */}
-              <div className={`grid grid-cols-1 sm:grid-cols-2 ${analytics.total_discount > 0 ? "md:grid-cols-6" : "md:grid-cols-5"} gap-4`}>
+              <div className={`grid grid-cols-1 sm:grid-cols-2 ${(analytics.total_discount > 0 || analytics.total_scope_amount > 0) ? "md:grid-cols-6" : "md:grid-cols-5"} gap-4`}>
                 <div className="bg-slate-50 rounded-xl p-4 border border-slate-100">
                   <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">Original Contract</p>
                   <p className="text-xl font-black text-slate-900">{formatCurrency(analytics.contract_amount)}</p>
@@ -73,6 +73,12 @@ const ProjectDetailsModal = ({ project, onClose }) => {
                   <div className="bg-amber-50 rounded-xl p-4 border border-amber-100">
                     <p className="text-[10px] font-bold text-amber-600 uppercase tracking-wider mb-1">Discounts Given</p>
                     <p className="text-xl font-black text-amber-700">{formatCurrency(analytics.total_discount)}</p>
+                  </div>
+                )}
+                {(analytics.total_scope_amount || 0) > 0 && (
+                  <div className="bg-rose-50 rounded-xl p-4 border border-rose-100">
+                    <p className="text-[10px] font-bold text-rose-600 uppercase tracking-wider mb-1">Scope Bifurcation</p>
+                    <p className="text-xl font-black text-rose-700">−{formatCurrency(analytics.total_scope_amount)}</p>
                   </div>
                 )}
                 <div className="bg-indigo-50 rounded-xl p-4 border border-indigo-100">
