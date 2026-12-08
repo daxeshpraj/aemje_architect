@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import axios from 'axios';
-import { LayoutDashboard, Lock, User, AlertCircle, Loader2 } from 'lucide-react';
+import { Lock, User, AlertCircle, Loader2 } from 'lucide-react';
+
+const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 
 const Login = ({ onLoginSuccess }) => {
   const [username, setUsername] = useState('');
@@ -14,7 +16,7 @@ const Login = ({ onLoginSuccess }) => {
     setError('');
 
     try {
-      const response = await axios.post('/api/auth/login', {
+      const response = await axios.post(`${BACKEND_URL}/api/auth/login`, {
         username,
         password,
       });

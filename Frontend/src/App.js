@@ -52,6 +52,8 @@ import {
   Search,
 } from "lucide-react";
 
+const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
+
 // Configure axios to send the token with every request
 axios.interceptors.request.use(
   (config) => {
@@ -329,7 +331,7 @@ function App() {
       const token = localStorage.getItem("token");
       if (token) {
         try {
-          const response = await axios.get("/api/auth/me");
+          const response = await axios.get(`${BACKEND_URL}/api/auth/me`);
           setUser(response.data);
           localStorage.setItem("user", JSON.stringify(response.data));
         } catch (error) {
@@ -391,7 +393,7 @@ function App() {
   useEffect(() => {
     const fetchPermissions = async () => {
       try {
-        const response = await axios.get("/api/permissions");
+        const response = await axios.get(`${BACKEND_URL}/api/permissions`);
         setPermissions(response.data);
       } catch (error) {
         console.error("Failed to fetch permissions", error);

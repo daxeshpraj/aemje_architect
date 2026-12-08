@@ -11,6 +11,7 @@ memory/
 *.msi
 backend/uploads/
 backend/logs/
+backend/venv/
 .emergent/
 scratch/
 .gemini/

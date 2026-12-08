@@ -10,6 +10,8 @@ import {
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { toast } from "sonner";
+
+const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 import { 
   Upload, 
   X, 
@@ -79,8 +81,8 @@ const ImportModal = ({ isOpen, onClose, entityType, onImportSuccess, staff_id = 
 
     try {
       const url = staff_id 
-        ? `/api/import/${entityType}?staff_id=${staff_id}` 
-        : `/api/import/${entityType}`;
+        ? `${BACKEND_URL}/api/import/${entityType}?staff_id=${staff_id}` 
+        : `${BACKEND_URL}/api/import/${entityType}`;
         
       const response = await axios.post(url, formData, {
         headers: {
