@@ -6,13 +6,25 @@ import { X } from "lucide-react";
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
 
+const toLocalDatetimeString = (dateObj) => {
+  if (!dateObj) return "";
+  const d = new Date(dateObj);
+  if (isNaN(d.getTime())) return "";
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  const hours = String(d.getHours()).padStart(2, "0");
+  const minutes = String(d.getMinutes()).padStart(2, "0");
+  return `${year}-${month}-${day}T${hours}:${minutes}`;
+};
+
 const LooseExpenseModal = ({ expense, onClose, projects = [] }) => {
   const [formData, setFormData] = useState({
     project_id: "",
     vendor_name: "",
     amount: "",
     category: "Material",
-    date: new Date().toISOString().split('T')[0],
+    date: toLocalDatetimeString(new Date()),
     description: "",
     payment_mode: "CASH",
     added_by: ""
@@ -25,7 +37,7 @@ const LooseExpenseModal = ({ expense, onClose, projects = [] }) => {
         vendor_name: expense.vendor_name,
         amount: expense.amount.toString(),
         category: expense.category,
-        date: new Date(expense.date).toISOString().split('T')[0],
+        date: toLocalDatetimeString(expense.date),
         description: expense.description || "",
         payment_mode: expense.payment_mode,
         added_by: expense.added_by || ""
@@ -90,8 +102,8 @@ const LooseExpenseModal = ({ expense, onClose, projects = [] }) => {
               <input type="number" required step="0.01" value={formData.amount} onChange={(e) => setFormData({...formData, amount: e.target.value})} className="w-full px-4 py-2 border dark:border-gray-700 dark:bg-gray-800 dark:text-white rounded-lg" />
             </div>
             <div>
-              <label className="block text-sm font-medium mb-1 text-gray-700 dark:text-gray-300">Date *</label>
-              <input type="date" required value={formData.date} onChange={(e) => setFormData({...formData, date: e.target.value})} className="w-full px-4 py-2 border dark:border-gray-700 dark:bg-gray-800 dark:text-white rounded-lg" />
+              <label className="block text-sm font-medium mb-1 text-gray-700 dark:text-gray-300">Date & Time *</label>
+              <input type="datetime-local" required value={formData.date} onChange={(e) => setFormData({...formData, date: e.target.value})} className="w-full px-4 py-2 border dark:border-gray-700 dark:bg-gray-800 dark:text-white rounded-lg" />
             </div>
           </div>
           <div className="grid grid-cols-2 gap-4">
