@@ -134,7 +134,7 @@ const ProjectLedger = ({ project, onBack, onUpdate }) => {
       `"Client Name:", "${(ledgerData.project?.client_name || project.client_name).replace(/"/g, '""')}"`,
       `"Original Contract Value:", "${ledgerData.project?.original_contract_amount ?? project.original_contract_amount ?? project.contract_amount}"`,
       `"Revised Contract Value:", "${ledgerData.project?.contract_amount || project.contract_amount}"`,
-      `"Total Scope Bifurcation:", "${ledgerData.project?.total_scope_amount || 0}"`,
+      `"Scope Adjustment:", "${ledgerData.project?.scope_adjustment || 0}"`,
       `"Total Received:", "${ledgerData.summary?.total_received || 0}"`,
       `"Total Spent:", "${ledgerData.summary?.total_spent || 0}"`,
       `"Net Project Profit:", "${ledgerData.summary?.net_balance || 0}"`,
@@ -250,8 +250,10 @@ const ProjectLedger = ({ project, onBack, onUpdate }) => {
             <div>
               <p className="text-xs font-semibold text-indigo-600 uppercase tracking-wider">Revised Contract</p>
               <p className="text-2xl font-bold text-indigo-700 dark:text-indigo-300 mt-1">{formatCurrency(ledgerData.project?.contract_amount || 0)}</p>
-              {(ledgerData.project?.total_scope_amount || 0) > 0 && (
-                <p className="text-[10px] text-gray-400 mt-1">Scopes −{formatCurrency(ledgerData.project.total_scope_amount)}</p>
+              {(ledgerData.project?.scope_adjustment || 0) !== 0 && (
+                <p className="text-[10px] text-gray-400 mt-1">
+                  Scopes {ledgerData.project.scope_adjustment > 0 ? "+" : "−"}{formatCurrency(Math.abs(ledgerData.project.scope_adjustment))}
+                </p>
               )}
             </div>
             <div className="w-12 h-12 bg-indigo-50 dark:bg-indigo-900/20 rounded-lg flex items-center justify-center">

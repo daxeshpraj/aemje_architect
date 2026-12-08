@@ -7,7 +7,7 @@ import CustomerModal from "./CustomerModal";
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
 
-const CustomerMasterModal = ({ onClose }) => {
+const CustomerMasterModal = ({ onClose, initialCustomerId = null }) => {
   const [customers, setCustomers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -17,6 +17,15 @@ const CustomerMasterModal = ({ onClose }) => {
   useEffect(() => {
     fetchCustomers();
   }, []);
+
+  useEffect(() => {
+    if (!initialCustomerId || loading || !customers.length) return;
+    const customer = customers.find((c) => c.id === initialCustomerId);
+    if (customer) {
+      setEditingCustomer(customer);
+      setIsModalOpen(true);
+    }
+  }, [initialCustomerId, customers, loading]);
 
   const fetchCustomers = async () => {
     try {

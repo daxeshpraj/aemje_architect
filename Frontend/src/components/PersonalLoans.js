@@ -9,7 +9,7 @@ import { generatePersonalLoansListPDF } from "../utils/pdfGenerator";
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
 
-const PersonalLoans = ({ onUpdate, onBack, canGoBack }) => {
+const PersonalLoans = ({ onUpdate, onBack, canGoBack, openTarget, onOpenTargetConsumed }) => {
   const [loans, setLoans] = useState([]);
   const [analytics, setAnalytics] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -28,6 +28,15 @@ const PersonalLoans = ({ onUpdate, onBack, canGoBack }) => {
   useEffect(() => {
     fetchData();
   }, []);
+
+  useEffect(() => {
+    if (!openTarget || openTarget.page !== "personal-loans" || loading) return;
+    if (openTarget.modal === "loan-details" && openTarget.id) {
+      const loan = loans.find((l) => l.id === openTarget.id);
+      if (loan) setSelectedLoan(loan);
+      onOpenTargetConsumed?.();
+    }
+  }, [openTarget, loans, loading]);
 
   const fetchData = async () => {
     try {

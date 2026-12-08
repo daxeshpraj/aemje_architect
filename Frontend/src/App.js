@@ -22,6 +22,8 @@ import PurchaseTracking from "@/components/PurchaseTracking";
 import RoleManagement from "@/components/RoleManagement";
 import Inquiries from "@/components/Inquiries";
 import PartnerProfitSharing from "@/components/PartnerProfitSharing";
+import DatabaseBackup from "@/components/DatabaseBackup";
+import GlobalSearch from "@/components/GlobalSearch";
 import { Toaster } from "@/components/ui/sonner";
 import {
   ChevronDown,
@@ -46,6 +48,8 @@ import {
   Settings,
   UserCheck,
   MessageSquare,
+  Database,
+  Search,
 } from "lucide-react";
 
 // Configure axios to send the token with every request
@@ -336,16 +340,44 @@ function App() {
     verifySession();
   }, []);
 
+  const [searchOpenTarget, setSearchOpenTarget] = useState(null);
+  const [searchFocusToken, setSearchFocusToken] = useState(0);
+
   const handleRefresh = () => setRefreshTrigger((prev) => prev + 1);
   const handleNavigate = (page) => {
-    if (page === currentPage) return;
-    setPageHistory((prev) => [...prev, page]);
+    if (page !== currentPage) {
+      setPageHistory((prev) => [...prev, page]);
+    }
     setSidebarOpen(false);
   };
   const handleBack = () => {
     if (pageHistory.length > 1) setPageHistory((prev) => prev.slice(0, -1));
   };
   const handleMenuClick = (page) => handleNavigate(page);
+  const handleOpenSearchResult = (result) => {
+    if (!result?.page) return;
+    setSearchOpenTarget({
+      page: result.page,
+      type: result.type,
+      modal: result.open?.modal || null,
+      id: result.open?.id || result.id,
+    });
+    handleNavigate(result.page);
+  };
+  const clearSearchOpenTarget = () => setSearchOpenTarget(null);
+
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        if (!user) return;
+        handleNavigate("global-search");
+        setSearchFocusToken((t) => t + 1);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [user, currentPage]);
   const toggleGroup = (id) => setExpandedGroups((prev) => ({ ...prev, [id]: !prev[id] }));
   const handleLogout = () => {
     localStorage.removeItem("token");
@@ -379,6 +411,7 @@ function App() {
     if (!user) return [];
     const isAllowed = (item) => {
       if (user.role === 'ADMIN') return true;
+      if (item.id === 'global-search' || item.id === 'dashboard') return true;
       if (item.type === "single") return allowedModules.includes(item.id);
       if (item.type === "group") {
         return item.items.some(subItem => allowedModules.includes(subItem.id)) || allowedModules.includes(item.id);
@@ -387,6 +420,7 @@ function App() {
     };
     const items = [
       { id: "dashboard", label: "Dashboard", icon: LayoutDashboard, type: "single" },
+      { id: "global-search", label: "Global Search", icon: Search, type: "single" },
       { id: "projects-menu", label: "Projects", icon: Briefcase, type: "group", items: [
           { id: "projects", label: "All Projects" }, 
           { id: "customer-payments", label: "Client Payments Received" }, 
@@ -407,6 +441,7 @@ function App() {
       { id: "user-management", label: "User Management", icon: UserCheck, type: "single" },
       { id: "role-management", label: "Role Management", icon: Shield, type: "single" },
       { id: "master-settings", label: "Master Settings", icon: Settings, type: "single" },
+      { id: "database-backup", label: "Database Backup", icon: Database, type: "single" },
     ];
     return items.filter(item => isAllowed(item));
   }, [user, allowedModules]);
@@ -415,15 +450,26 @@ function App() {
 
   const renderContent = () => {
     if (!user) return null;
-    const commonProps = { onUpdate: handleRefresh, onNavigate: handleNavigate, onBack: handleBack, canGoBack: pageHistory.length > 1 };
+    const commonProps = {
+      onUpdate: handleRefresh,
+      onNavigate: handleNavigate,
+      onBack: handleBack,
+      canGoBack: pageHistory.length > 1,
+      openTarget: searchOpenTarget,
+      onOpenTargetConsumed: clearSearchOpenTarget,
+    };
     const isAllowedPage = (id) => {
       if (user.role === 'ADMIN') return true;
+      if (id === 'global-search' || id === 'dashboard') return true;
       return allowedModules.includes(id);
     };
 
     return (
       <>
         <PageWrapper id="dashboard" currentPage={currentPage} allowed={isAllowedPage('dashboard')}><Dashboard refreshTrigger={refreshTrigger} onNavigate={handleNavigate} /></PageWrapper>
+        <PageWrapper id="global-search" currentPage={currentPage} allowed={isAllowedPage('global-search')}>
+          <GlobalSearch onOpenSearchResult={handleOpenSearchResult} autoFocusToken={searchFocusToken} />
+        </PageWrapper>
         <PageWrapper id="projects" currentPage={currentPage} allowed={isAllowedPage('projects')}><Projects {...commonProps} /></PageWrapper>
         <PageWrapper id="inquiries" currentPage={currentPage} allowed={isAllowedPage('inquiries')}><Inquiries {...commonProps} /></PageWrapper>
         <PageWrapper id="vendors" currentPage={currentPage} allowed={isAllowedPage('vendors')}><Vendors {...commonProps} /></PageWrapper>
@@ -444,6 +490,7 @@ function App() {
         <PageWrapper id="user-management" currentPage={currentPage} allowed={isAllowedPage('user-management')}><UserManagement {...commonProps} /></PageWrapper>
         <PageWrapper id="role-management" currentPage={currentPage} allowed={isAllowedPage('role-management')}><RoleManagement {...commonProps} /></PageWrapper>
         <PageWrapper id="master-settings" currentPage={currentPage} allowed={isAllowedPage('master-settings')}><MasterSettings {...commonProps} /></PageWrapper>
+        <PageWrapper id="database-backup" currentPage={currentPage} allowed={isAllowedPage('database-backup')}><DatabaseBackup {...commonProps} /></PageWrapper>
         <PageWrapper id="loose-expenses" currentPage={currentPage} allowed={isAllowedPage('vendors-menu')}><LooseExpenses {...commonProps} /></PageWrapper>
       </>
     );

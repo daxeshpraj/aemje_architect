@@ -8,7 +8,7 @@ import ImportModal from "./ImportModal";
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
 
-const Vendors = ({ onUpdate, onBack, canGoBack }) => {
+const Vendors = ({ onUpdate, onBack, canGoBack, openTarget, onOpenTargetConsumed }) => {
   const [vendors, setVendors] = useState([]);
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -24,6 +24,18 @@ const Vendors = ({ onUpdate, onBack, canGoBack }) => {
     fetchVendors();
     fetchVendorTypes();
   }, []);
+
+  useEffect(() => {
+    if (!openTarget || openTarget.page !== "vendors" || loading) return;
+    if (openTarget.modal === "vendor" && openTarget.id) {
+      const vendor = vendors.find((v) => v.id === openTarget.id);
+      if (vendor) {
+        setEditingVendor(vendor);
+        setIsModalOpen(true);
+      }
+      onOpenTargetConsumed?.();
+    }
+  }, [openTarget, vendors, loading]);
 
   const fetchVendorTypes = async () => {
     try {

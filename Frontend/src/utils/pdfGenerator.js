@@ -649,7 +649,7 @@ export const generateProjectLedgerPDF = (project, ledgerData, filteredLedger) =>
     project.contract_amount ??
     0;
   const revisedContract = ledgerData.project?.contract_amount ?? project.contract_amount ?? 0;
-  const totalScopeAmount = ledgerData.project?.total_scope_amount ?? ledgerData.summary?.total_scope_amount ?? 0;
+  const scopeAdjustment = ledgerData.project?.scope_adjustment ?? ledgerData.summary?.scope_adjustment ?? 0;
 
   let y = 50;
   doc.setFontSize(14);
@@ -663,7 +663,7 @@ export const generateProjectLedgerPDF = (project, ledgerData, filteredLedger) =>
   doc.text(`Original Contract Value: ${formatCurrency(originalContract)}`, 14, y);
   y += 5;
   doc.text(
-    `Revised Contract Value: ${formatCurrency(revisedContract)}${totalScopeAmount > 0 ? ` (Scopes −${formatCurrency(totalScopeAmount)})` : ""}`,
+    `Revised Contract Value: ${formatCurrency(revisedContract)}${scopeAdjustment ? ` (Scopes ${scopeAdjustment > 0 ? "+" : "−"}${formatCurrency(Math.abs(scopeAdjustment))})` : ""}`,
     14,
     y
   );
@@ -1298,13 +1298,13 @@ export const generateScopeAndPaymentDetailsPDF = (project, additionalWorks, cust
   addHeader(doc, "Scope & Payment Details Statement");
 
   const originalContract = project.original_contract_amount !== undefined ? project.original_contract_amount : (project.contract_amount || 0);
-  const totalScopeAmount = project.total_scope_amount ?? (project.scopes || []).reduce((sum, s) => sum + Math.abs(s.contract_amount || 0), 0);
+  const scopeAdjustment = project.scope_adjustment ?? 0;
   const additions = additionalWorks.filter((item) => (item.amount || 0) >= 0);
   const deductions = additionalWorks.filter((item) => (item.amount || 0) < 0);
 
   const totalAdditions = additions.reduce((sum, item) => sum + item.amount, 0);
   const totalDeductions = deductions.reduce((sum, item) => sum + Math.abs(item.amount), 0);
-  const revisedTotalProjectValue = originalContract + totalAdditions - totalDeductions - totalScopeAmount;
+  const revisedTotalProjectValue = originalContract + totalAdditions - totalDeductions + scopeAdjustment;
 
   const totalReceived = customerPayments.reduce((sum, p) => sum + p.amount, 0);
   const outstandingBalance = revisedTotalProjectValue - totalReceived;
@@ -1479,7 +1479,7 @@ export const generateScopeAndPaymentDetailsPDF = (project, additionalWorks, cust
   doc.setTextColor(15, 23, 42);
   doc.text("Project Bifurcation / Scopes (-):", 18, y + 33);
   doc.setFont("helvetica", "bold");
-  doc.text(formatCurrency(totalScopeAmount), 140, y + 33);
+  doc.text(formatCurrency(Math.abs(scopeAdjustment)), 140, y + 33);
 
   // Highlight box for Revised Total Project Value
   doc.setFillColor(254, 243, 199); // Amber-100 highlight background
@@ -1516,14 +1516,14 @@ export const generateBillingInvoicePDF = (project, additionalWorks, customerPaym
   addHeader(doc, "Project Billing Invoice & Statement");
 
   const originalContract = project.original_contract_amount !== undefined ? project.original_contract_amount : (project.contract_amount || 0);
-  const totalScopeAmount = project.total_scope_amount ?? (project.scopes || []).reduce((sum, s) => sum + Math.abs(s.contract_amount || 0), 0);
+  const scopeAdjustment = project.scope_adjustment ?? 0;
   const additions = additionalWorks.filter((item) => (item.amount || 0) >= 0);
   const deductions = additionalWorks.filter((item) => (item.amount || 0) < 0);
 
   const totalAdditions = additions.reduce((sum, item) => sum + item.amount, 0);
   const totalDeductions = deductions.reduce((sum, item) => sum + Math.abs(item.amount), 0);
   const totalDiscounts = discounts.reduce((sum, item) => sum + item.amount, 0);
-  const revisedTotalProjectValue = originalContract + totalAdditions - totalDeductions - totalDiscounts - totalScopeAmount;
+  const revisedTotalProjectValue = originalContract + totalAdditions - totalDeductions - totalDiscounts + scopeAdjustment;
 
   const totalReceived = customerPayments.reduce((sum, p) => sum + p.amount, 0);
   const outstandingBalance = revisedTotalProjectValue - totalReceived;
@@ -1704,7 +1704,7 @@ export const generateBillingInvoicePDF = (project, additionalWorks, customerPaym
   }
 
   const hasDiscount = totalDiscounts > 0;
-  const hasScopes = totalScopeAmount > 0;
+  const hasScopes = scopeAdjustment !== 0;
   const boxHeight = 58 + (hasDiscount ? 6 : 0) + (hasScopes ? 6 : 0);
   doc.setFillColor(243, 244, 246);
   doc.rect(14, y, 182, boxHeight, "F");
@@ -1736,7 +1736,7 @@ export const generateBillingInvoicePDF = (project, additionalWorks, customerPaym
     doc.setFont("helvetica", "normal");
     doc.text("Project Bifurcation / Scopes (-):", 18, y + currentYOffset + 6);
     doc.setFont("helvetica", "bold");
-    doc.text(formatCurrency(totalScopeAmount), 140, y + currentYOffset + 6);
+    doc.text(formatCurrency(Math.abs(scopeAdjustment)), 140, y + currentYOffset + 6);
     currentYOffset += 6;
   }
 

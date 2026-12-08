@@ -9,7 +9,7 @@ import { generateVendorVoucherPDF, generateAgencyPaymentsReportPDF, generateAgen
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
 
-const VendorPayments = ({ onUpdate, onBack, canGoBack }) => {
+const VendorPayments = ({ onUpdate, onBack, canGoBack, openTarget, onOpenTargetConsumed }) => {
   const [payments, setPayments] = useState([]);
   const [vendors, setVendors] = useState([]);
   const [projects, setProjects] = useState([]);
@@ -29,6 +29,18 @@ const VendorPayments = ({ onUpdate, onBack, canGoBack }) => {
   useEffect(() => {
     fetchData();
   }, []);
+
+  useEffect(() => {
+    if (!openTarget || openTarget.page !== "vendor-payments" || loading) return;
+    if (openTarget.modal === "vendor-payment" && openTarget.id) {
+      const payment = payments.find((p) => p.id === openTarget.id);
+      if (payment) {
+        setEditingPayment(payment);
+        setIsModalOpen(true);
+      }
+      onOpenTargetConsumed?.();
+    }
+  }, [openTarget, payments, loading]);
 
   const fetchData = async () => {
     try {

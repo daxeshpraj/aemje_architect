@@ -9,7 +9,7 @@ import { generateGeneralExpensesPDF } from "../utils/pdfGenerator";
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
 
-const GeneralExpenses = ({ onUpdate, onBack, canGoBack }) => {
+const GeneralExpenses = ({ onUpdate, onBack, canGoBack, openTarget, onOpenTargetConsumed }) => {
   const [expenses, setExpenses] = useState([]);
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -27,6 +27,18 @@ const GeneralExpenses = ({ onUpdate, onBack, canGoBack }) => {
   useEffect(() => {
     fetchExpenses();
   }, []);
+
+  useEffect(() => {
+    if (!openTarget || openTarget.page !== "general-expenses" || loading) return;
+    if (openTarget.modal === "general-expense" && openTarget.id) {
+      const expense = expenses.find((e) => e.id === openTarget.id);
+      if (expense) {
+        setEditingExpense(expense);
+        setIsModalOpen(true);
+      }
+      onOpenTargetConsumed?.();
+    }
+  }, [openTarget, expenses, loading]);
 
   const fetchExpenses = async () => {
     try {

@@ -8,7 +8,7 @@ import { generateCustomerReceiptPDF, generateClientPaymentsReportPDF } from "../
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
 
-const CustomerPayments = ({ onUpdate, onBack, canGoBack }) => {
+const CustomerPayments = ({ onUpdate, onBack, canGoBack, openTarget, onOpenTargetConsumed }) => {
   const [payments, setPayments] = useState([]);
   const [projects, setProjects] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -24,6 +24,18 @@ const CustomerPayments = ({ onUpdate, onBack, canGoBack }) => {
   useEffect(() => {
     fetchData();
   }, []);
+
+  useEffect(() => {
+    if (!openTarget || openTarget.page !== "customer-payments" || loading) return;
+    if (openTarget.modal === "customer-payment" && openTarget.id) {
+      const payment = payments.find((p) => p.id === openTarget.id);
+      if (payment) {
+        setEditingPayment(payment);
+        setIsModalOpen(true);
+      }
+      onOpenTargetConsumed?.();
+    }
+  }, [openTarget, payments, loading]);
 
   const fetchData = async () => {
     try {

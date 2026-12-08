@@ -11,7 +11,7 @@ import { generateLooseExpensesReportPDF } from "../utils/pdfGenerator";
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
 
-const LooseExpenses = ({ onUpdate, onBack, canGoBack }) => {
+const LooseExpenses = ({ onUpdate, onBack, canGoBack, openTarget, onOpenTargetConsumed }) => {
   const [expenses, setExpenses] = useState([]);
   const [projects, setProjects] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -30,6 +30,18 @@ const LooseExpenses = ({ onUpdate, onBack, canGoBack }) => {
   useEffect(() => {
     fetchData();
   }, []);
+
+  useEffect(() => {
+    if (!openTarget || openTarget.page !== "loose-expenses" || loading) return;
+    if (openTarget.modal === "loose-expense" && openTarget.id) {
+      const expense = expenses.find((e) => e.id === openTarget.id);
+      if (expense) {
+        setEditingExpense(expense);
+        setIsModalOpen(true);
+      }
+      onOpenTargetConsumed?.();
+    }
+  }, [openTarget, expenses, loading]);
 
   const fetchData = async () => {
     try {

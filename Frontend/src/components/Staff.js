@@ -9,7 +9,7 @@ import { Plus, Edit2, Trash2, Eye, UserCheck, UserCog, ArrowLeft, Search, X, Fil
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
 
-const Staff = ({ onUpdate, onBack, canGoBack, staffTypeFilter = "all" }) => {
+const Staff = ({ onUpdate, onBack, canGoBack, staffTypeFilter = "all", openTarget, onOpenTargetConsumed }) => {
   const [staffList, setStaffList] = useState([]);
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -20,6 +20,7 @@ const Staff = ({ onUpdate, onBack, canGoBack, staffTypeFilter = "all" }) => {
 
   const isPartnerPage = staffTypeFilter === "PARTNER" || staffTypeFilter === "Partner";
   const isEmployeePage = staffTypeFilter === "EMPLOYEE" || staffTypeFilter === "Employee";
+  const pageId = isPartnerPage ? "partner-master" : "employees";
 
   // Filter States
   const [searchTerm, setSearchTerm] = useState("");
@@ -29,6 +30,18 @@ const Staff = ({ onUpdate, onBack, canGoBack, staffTypeFilter = "all" }) => {
     fetchStaff();
     fetchDesignations();
   }, []);
+
+  useEffect(() => {
+    if (!openTarget || openTarget.page !== pageId || loading) return;
+    if (openTarget.modal === "staff" && openTarget.id) {
+      const person = staffList.find((s) => s.id === openTarget.id);
+      if (person) {
+        setEditingStaff(person);
+        setIsModalOpen(true);
+      }
+      onOpenTargetConsumed?.();
+    }
+  }, [openTarget, staffList, loading, pageId]);
 
   const fetchDesignations = async () => {
     try {

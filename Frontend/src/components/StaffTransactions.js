@@ -9,7 +9,7 @@ import { generateStaffLedgerPDF } from '../utils/pdfGenerator';
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
 
-const StaffTransactions = ({ onUpdate, onBack, canGoBack, ledgerType = "BANK", staffTypeFilter = "all" }) => {
+const StaffTransactions = ({ onUpdate, onBack, canGoBack, ledgerType = "BANK", staffTypeFilter = "all", openTarget, onOpenTargetConsumed }) => {
   const [staffList, setStaffList] = useState([]);
   const [projects, setProjects] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -17,6 +17,7 @@ const StaffTransactions = ({ onUpdate, onBack, canGoBack, ledgerType = "BANK", s
   const [selectedStaffForTx, setSelectedStaffForTx] = useState(null);
   const [editingTransaction, setEditingTransaction] = useState(null);
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+  const pageId = ledgerType === "CASH" ? "staff-cash" : "staff-advances";
 
   // View State: 'summary', 'ledger', or 'global'
   const [view, setView] = useState(ledgerType === "BANK" || ledgerType === "CASH" ? "global" : "summary");
@@ -46,6 +47,19 @@ const StaffTransactions = ({ onUpdate, onBack, canGoBack, ledgerType = "BANK", s
       fetchStaffSummary();
     }
   }, [ledgerType]);
+
+  useEffect(() => {
+    if (!openTarget || openTarget.page !== pageId || loading) return;
+    if (openTarget.modal === "staff-transaction" && openTarget.id) {
+      const tx = (ledgerData.transactions || []).find((t) => t.id === openTarget.id);
+      if (tx) {
+        setEditingTransaction(tx);
+        setSelectedStaffForTx(null);
+        setIsModalOpen(true);
+      }
+      onOpenTargetConsumed?.();
+    }
+  }, [openTarget, ledgerData, loading, pageId]);
 
   const fetchPersons = async () => {
     try {

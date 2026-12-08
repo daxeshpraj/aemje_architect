@@ -52,7 +52,8 @@ const RoleManagement = () => {
     { id: 'reports', label: 'Reports & Analytics', icon: FileText },
     { id: 'user-management', label: 'User Management', icon: Shield },
     { id: 'role-management', label: 'Role Management', icon: Shield },
-    { id: 'master-settings', label: 'Master Settings', icon: Settings2 }
+    { id: 'master-settings', label: 'Master Settings', icon: Settings2 },
+    { id: 'database-backup', label: 'Database Backup', icon: Settings2 }
   ];
 
   const [permissions, setPermissions] = useState({

@@ -3,7 +3,7 @@ from fastapi.security import OAuth2PasswordBearer
 from fastapi.staticfiles import StaticFiles
 import shutil
 
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
 from fastapi.encoders import jsonable_encoder
 import pandas as pd
 import io
@@ -12,6 +12,9 @@ from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 import os
 import logging
+import re
+import subprocess
+import urllib.parse
 from pathlib import Path
 from typing import List, Optional
 import uuid
@@ -20,12 +23,16 @@ from enum import Enum
 from sqlmodel import SQLModel, Field, Session, create_engine, select, Relationship
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy import text, extract
+from sqlalchemy import DateTime, text, extract, or_, cast, String
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
+
+def naive_dt(**kwargs):
+    """SQLModel 0.0.22+ treats datetime as timezone-aware. This DB stores naive timestamps."""
+    return Field(sa_type=DateTime(timezone=False), **kwargs)
 
 # Database connection
 DATABASE_URL = os.environ.get(
@@ -63,6 +70,7 @@ async def lifespan(app: FastAPI):
             "ALTER TABLE project ADD COLUMN IF NOT EXISTS parent_id VARCHAR",
             "ALTER TABLE project ADD COLUMN IF NOT EXISTS profit_distributed BOOLEAN DEFAULT FALSE",
             "ALTER TABLE customerpayment ADD COLUMN IF NOT EXISTS scope_id VARCHAR",
+            "ALTER TABLE projectscope ADD COLUMN IF NOT EXISTS amount_mode VARCHAR DEFAULT 'text'",
             "UPDATE looseexpense SET category = 'Extra Work' WHERE category = 'Miscellaneous'",
             "ALTER TABLE vendorcontract ADD COLUMN IF NOT EXISTS description VARCHAR",
         ]
@@ -246,7 +254,7 @@ async def lifespan(app: FastAPI):
         p_res = await session.execute(select(PermissionMapping))
         if not p_res.scalars().first():
             # Defaults for ADMIN
-            modules = ['dashboard', 'projects', 'procurement', 'vendors', 'staff', 'expenses', 'reports', 'user-management', 'role-management', 'master-settings']
+            modules = ['dashboard', 'projects', 'procurement', 'vendors', 'staff', 'expenses', 'reports', 'user-management', 'role-management', 'master-settings', 'database-backup']
             for m in modules:
                 session.add(PermissionMapping(role='ADMIN', module_id=m, is_enabled=True))
             
@@ -479,12 +487,12 @@ class Customer(SQLModel, table=True):
     contact_number: Optional[str] = None
     email: Optional[str] = None
     address: Optional[str] = None
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 class Inquiry(SQLModel, table=True):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
     customer_id: str = Field(foreign_key="customer.id")
-    inquiry_date: datetime
+    inquiry_date: datetime = naive_dt()
     project_type: str # TURNKEY, CONSULTATION
     source: InquirySource = InquirySource.OTHER
     reference_by: Optional[str] = None
@@ -494,11 +502,11 @@ class Inquiry(SQLModel, table=True):
     service_requested: Optional[str] = None
     description: Optional[str] = None
     status: InquiryStatus = InquiryStatus.NEW
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 class VendorTypeMaster(SQLModel, table=True):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
     name: str = Field(index=True, unique=True)
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 class DesignationMaster(SQLModel, table=True):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
@@ -509,7 +517,7 @@ class PermissionMapping(SQLModel, table=True):
     role: str = Field(index=True) # ADMIN, STAFF, USER
     module_id: str = Field(index=True) # e.g. 'procurement', 'dashboard'
     is_enabled: bool = Field(default=True)
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 class PartnerShare(SQLModel, table=True):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
@@ -522,7 +530,8 @@ class ProjectScope(SQLModel, table=True):
     project_id: str = Field(foreign_key="project.id")
     name: str # e.g. 'Civil', 'Interior'
     contract_amount: float
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    amount_mode: str = Field(default="text")  # text = note only, add = +amount, deduct = -amount
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 class Project(SQLModel, table=True):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
@@ -531,11 +540,11 @@ class Project(SQLModel, table=True):
     project_type: ProjectType
     contract_amount: Optional[float] = None
     status: ProjectStatus = ProjectStatus.ACTIVE
-    start_date: datetime
-    end_date: Optional[datetime] = None
+    start_date: datetime = naive_dt()
+    end_date: Optional[datetime] = naive_dt(default=None)
     description: Optional[str] = None
     profit_distributed: bool = False
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 class Vendor(SQLModel, table=True):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
@@ -545,18 +554,18 @@ class Vendor(SQLModel, table=True):
     contact_number: Optional[str] = None
     email: Optional[str] = None
     address: Optional[str] = None
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 class VendorPayment(SQLModel, table=True):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
     vendor_id: str = Field(foreign_key="vendor.id")
     project_id: str = Field(foreign_key="project.id")
     amount: float
-    payment_date: datetime
+    payment_date: datetime = naive_dt()
     payment_mode: PaymentMode
     description: Optional[str] = None
     invoice_number: Optional[str] = None
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 class VendorContract(SQLModel, table=True):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
@@ -565,55 +574,55 @@ class VendorContract(SQLModel, table=True):
     contract_amount: float
     description: Optional[str] = None
     status: str = Field(default="ACTIVE") # ACTIVE, COMPLETED
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 class CustomerPayment(SQLModel, table=True):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
     project_id: str = Field(foreign_key="project.id")
     scope_id: Optional[str] = Field(default=None, foreign_key="projectscope.id")
     amount: float
-    payment_date: datetime
+    payment_date: datetime = naive_dt()
     payment_mode: PaymentMode
     description: Optional[str] = None
     receipt_number: Optional[str] = None
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 class GeneralExpense(SQLModel, table=True):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
     title: str
     amount: float
     category: ExpenseCategory
-    date: datetime
+    date: datetime = naive_dt()
     description: Optional[str] = None
     payment_mode: PaymentMode
     paid_by: Optional[str] = None
     added_by: Optional[str] = None
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 class LooseExpense(SQLModel, table=True):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
     project_id: str = Field(foreign_key="project.id")
     vendor_name: str
     amount: float
-    date: datetime
+    date: datetime = naive_dt()
     category: str
     description: Optional[str] = None
     payment_mode: PaymentMode
     added_by: Optional[str] = None
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 class ServiceExpense(SQLModel, table=True):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
     service_name: str
     vendor_name: Optional[str] = None
     amount: float
-    date: datetime
+    date: datetime = naive_dt()
     category: str
     description: Optional[str] = None
     payment_mode: PaymentMode
     paid_by: Optional[str] = None
     added_by: Optional[str] = None
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 class Staff(SQLModel, table=True):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
@@ -625,9 +634,9 @@ class Staff(SQLModel, table=True):
     email: Optional[str] = None
     address: Optional[str] = None
     monthly_salary: Optional[float] = None
-    join_date: datetime
+    join_date: datetime = naive_dt()
     is_active: bool = True
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 class StaffTransaction(SQLModel, table=True):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
@@ -635,57 +644,57 @@ class StaffTransaction(SQLModel, table=True):
     person_name: Optional[str] = None
     transaction_type: StaffTransactionType
     amount: float
-    transaction_date: datetime
+    transaction_date: datetime = naive_dt()
     project_id: Optional[str] = Field(default=None, foreign_key="project.id")
     description: Optional[str] = None
     is_advance: bool = False
     reference_number: Optional[str] = None
     paid_by: Optional[str] = None
     ledger_type: str = Field(default="BANK")
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 class PersonMaster(SQLModel, table=True):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
     name: str = Field(index=True)
     ledger_type: str = Field(default="BANK")
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 class PersonalLoan(SQLModel, table=True):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
     person_name: str
     loan_type: LoanType
     amount: float
-    given_date: datetime
+    given_date: datetime = naive_dt()
     purpose: Optional[str] = None
     contact_number: Optional[str] = None
     address: Optional[str] = None
     status: LoanStatus = LoanStatus.PAID
-    expected_return_date: Optional[datetime] = None
+    expected_return_date: Optional[datetime] = naive_dt(default=None)
     payment_mode: PaymentMode
     notes: Optional[str] = None
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 class LoanRepayment(SQLModel, table=True):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
     loan_id: str = Field(foreign_key="personalloan.id")
     amount: float
-    repayment_date: datetime
+    repayment_date: datetime = naive_dt()
     payment_mode: PaymentMode
     type: LoanTransactionType = LoanTransactionType.RETURNED
     person_name: Optional[str] = None # Denormalized for easier DB review
     notes: Optional[str] = None
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 class LoosePurchase(SQLModel, table=True):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
     item_name: str
     vendor_name: str
     project_id: str = Field(foreign_key="project.id")
-    date: datetime
+    date: datetime = naive_dt()
     added_by: str  # Username of the staff member
     image_url: Optional[str] = None
     status: str = Field(default="ORDERED")
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 
 class ProjectAdditionalWork(SQLModel, table=True):
@@ -693,9 +702,9 @@ class ProjectAdditionalWork(SQLModel, table=True):
     project_id: str = Field(foreign_key="project.id")
     title: str
     amount: float
-    date: datetime
+    date: datetime = naive_dt()
     description: Optional[str] = None
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 
 class ProjectDiscount(SQLModel, table=True):
@@ -703,9 +712,9 @@ class ProjectDiscount(SQLModel, table=True):
     project_id: str = Field(foreign_key="project.id")
     title: str
     amount: float
-    date: datetime
+    date: datetime = naive_dt()
     description: Optional[str] = None
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 
 class User(SQLModel, table=True):
@@ -716,7 +725,7 @@ class User(SQLModel, table=True):
     role: Role = Role.USER
     linked_staff_id: Optional[str] = Field(default=None, foreign_key="staff.id")
     profile_image: Optional[str] = None
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/auth/login", auto_error=False)
 
@@ -761,6 +770,7 @@ class PartnerShareInput(PydanticBaseModel):
 class ProjectScopeInput(PydanticBaseModel):
     name: str
     contract_amount: float
+    amount_mode: str = "text"  # text | add | deduct
 
 class ProjectCreate(PydanticBaseModel):
     name: str
@@ -799,6 +809,22 @@ class UserCreate(PydanticBaseModel):
 
 # Helper to include partner shares in project response
 # Helper to normalize datetimes for database
+def normalize_scope_mode(mode):
+    mode = (mode or "text").strip().lower()
+    return mode if mode in ("text", "add", "deduct") else "text"
+
+def scope_adjustment_total(scopes):
+    """Plain amounts do not change the contract. + adds, - deducts."""
+    total = 0.0
+    for scope in scopes:
+        mode = normalize_scope_mode(getattr(scope, "amount_mode", None))
+        amount = abs(float(getattr(scope, "contract_amount", 0) or 0))
+        if mode == "add":
+            total += amount
+        elif mode == "deduct":
+            total -= amount
+    return total
+
 def normalize_dt(dt):
     if dt is None:
         return None
@@ -841,9 +867,8 @@ async def get_project_with_shares(project: Project, session: AsyncSession):
     scope_stmt = select(ProjectScope).where(ProjectScope.project_id == project.id)
     scope_res = await session.execute(scope_stmt)
     scopes = scope_res.scalars().all()
-    total_scope_amount = sum(abs(float(s.contract_amount or 0)) for s in scopes)
-    
-    # Get Additional Works
+    scope_adjustment = scope_adjustment_total(scopes)
+    total_scope_amount = -scope_adjustment
     add_work_stmt = select(ProjectAdditionalWork).where(ProjectAdditionalWork.project_id == project.id)
     add_work_res = await session.execute(add_work_stmt)
     additional_works = add_work_res.scalars().all()
@@ -860,9 +885,10 @@ async def get_project_with_shares(project: Project, session: AsyncSession):
     project_dict["scopes"] = [s.model_dump() for s in scopes]
     project_dict["original_contract_amount"] = project.contract_amount
     project_dict["total_scope_amount"] = total_scope_amount
-    # Bifurcation scopes reduce the effective contract; additional work / discounts adjust further
+    project_dict["scope_adjustment"] = scope_adjustment
+    # Only + / - scope amounts change the contract. Plain numbers are notes.
     base = float(project.contract_amount or 0)
-    project_dict["contract_amount"] = base + total_additional - total_discount - total_scope_amount
+    project_dict["contract_amount"] = base + total_additional - total_discount + scope_adjustment
     return project_dict
 
 # Project Routes
@@ -881,7 +907,12 @@ async def create_project(input: ProjectCreate, session: AsyncSession = Depends(g
         session.add(PartnerShare(project_id=project_obj.id, staff_id=share.staff_id, share_percentage=share.share_percentage))
         
     for scope in input.scopes:
-        session.add(ProjectScope(project_id=project_obj.id, name=scope.name, contract_amount=abs(float(scope.contract_amount or 0))))
+        session.add(ProjectScope(
+            project_id=project_obj.id,
+            name=scope.name,
+            contract_amount=abs(float(scope.contract_amount or 0)),
+            amount_mode=normalize_scope_mode(scope.amount_mode),
+        ))
         
     await session.commit()
     await session.refresh(project_obj)
@@ -921,7 +952,12 @@ async def update_project(project_id: str, input: ProjectUpdate, session: AsyncSe
     if input.scopes is not None:
         await session.execute(text(f"DELETE FROM projectscope WHERE project_id = '{project_id}'"))
         for scope in input.scopes:
-            session.add(ProjectScope(project_id=project_id, name=scope.name, contract_amount=abs(float(scope.contract_amount or 0))))
+            session.add(ProjectScope(
+                project_id=project_id,
+                name=scope.name,
+                contract_amount=abs(float(scope.contract_amount or 0)),
+                amount_mode=normalize_scope_mode(scope.amount_mode),
+            ))
             
     await session.commit()
     await session.refresh(project)
@@ -1914,9 +1950,8 @@ async def get_project_analytics(project_id: str, session: AsyncSession = Depends
     scope_stmt = select(ProjectScope).where(ProjectScope.project_id == project_id)
     scope_res = await session.execute(scope_stmt)
     scopes = scope_res.scalars().all()
-    total_scope_amount = sum(abs(float(s.contract_amount or 0)) for s in scopes)
-    
-    scope_received = []
+    scope_adjustment = scope_adjustment_total(scopes)
+    total_scope_amount = -scope_adjustment
     for s in scopes:
         pay_stmt = select(CustomerPayment).where(CustomerPayment.scope_id == s.id)
         pay_res = await session.execute(pay_stmt)
@@ -1943,7 +1978,7 @@ async def get_project_analytics(project_id: str, session: AsyncSession = Depends
     total_discount = sum(d.amount for d in discounts)
 
     contract_amount = float(project.contract_amount or 0)
-    revised_contract_amount = contract_amount + total_additional_work - total_discount - total_scope_amount
+    revised_contract_amount = contract_amount + total_additional_work - total_discount + scope_adjustment
     total_spent = total_vendor_paid + total_staff_paid + total_loose_paid
     profit = total_received - total_spent
     
@@ -1952,6 +1987,7 @@ async def get_project_analytics(project_id: str, session: AsyncSession = Depends
         "total_additional_work": total_additional_work,
         "total_discount": total_discount,
         "total_scope_amount": total_scope_amount,
+        "scope_adjustment": scope_adjustment,
         "revised_contract_amount": revised_contract_amount,
         "total_received": total_received,
         "total_vendor_paid": total_vendor_paid,
@@ -2037,9 +2073,10 @@ async def get_partner_shares_completed_projects(session: AsyncSession = Depends(
             # Scope bifurcation
             scope_stmt = select(ProjectScope).where(ProjectScope.project_id == project.id)
             scope_res = await session.execute(scope_stmt)
-            total_scope_amount = sum(abs(float(s.contract_amount or 0)) for s in scope_res.scalars().all())
+            scopes = scope_res.scalars().all()
+            scope_adjustment = scope_adjustment_total(scopes)
             
-            revised_contract = float(project.contract_amount or 0) + total_additional - total_discount - total_scope_amount
+            revised_contract = float(project.contract_amount or 0) + total_additional - total_discount + scope_adjustment
         
         # Spent calculation
         # Vendor Payments
@@ -2444,7 +2481,8 @@ async def get_project_ledger(project_id: str, session: AsyncSession = Depends(ge
         # Scope bifurcation amounts reduce effective contract and appear in Agency Ledger
         scope_stmt = select(ProjectScope).where(ProjectScope.project_id == project_id)
         scopes = (await session.execute(scope_stmt)).scalars().all()
-        total_scope_amount = sum(abs(float(s.contract_amount or 0)) for s in scopes)
+        scope_adjustment = scope_adjustment_total(scopes)
+        total_scope_amount = -scope_adjustment
 
         for s in scopes:
             try:
@@ -2461,7 +2499,8 @@ async def get_project_ledger(project_id: str, session: AsyncSession = Depends(ge
                     "total_paid": float(scope_paid),
                     "remaining": float(scope_amt - scope_paid),
                     "source_type": "scope",
-                    "scope_id": s.id
+                    "scope_id": s.id,
+                    "amount_mode": normalize_scope_mode(getattr(s, "amount_mode", None))
                 })
             except Exception as ex:
                 logging.error(f"Error processing scope summary for {getattr(s, 'name', 'unknown')}: {ex}")
@@ -2469,7 +2508,7 @@ async def get_project_ledger(project_id: str, session: AsyncSession = Depends(ge
         total_received = float(sum((getattr(p, 'amount', 0) or 0) for p in customer_payments))
         total_spent = float(sum((getattr(p, 'amount', 0) or 0) for p in vendor_payments) + sum((getattr(t, 'amount', 0) or 0) for t in staff_transactions) + sum((getattr(e, 'amount', 0) or 0) for e in loose_expenses))
         original_contract = float(getattr(project, 'contract_amount', 0) or 0)
-        revised_contract = original_contract + total_additional - total_discount - total_scope_amount
+        revised_contract = original_contract + total_additional - total_discount + scope_adjustment
         project_profit = revised_contract - total_spent
 
         return jsonable_encoder({
@@ -2479,15 +2518,17 @@ async def get_project_ledger(project_id: str, session: AsyncSession = Depends(ge
                 "client_name": project.client_name,
                 "original_contract_amount": original_contract,
                 "total_scope_amount": total_scope_amount,
+                "scope_adjustment": scope_adjustment,
                 "contract_amount": revised_contract
             },
             "ledger": ledger[::-1], 
             "vendor_summary": vendor_sum,
-            "scopes": [{"id": s.id, "name": s.name, "contract_amount": abs(float(s.contract_amount or 0))} for s in scopes],
+            "scopes": [{"id": s.id, "name": s.name, "contract_amount": abs(float(s.contract_amount or 0)), "amount_mode": normalize_scope_mode(getattr(s, "amount_mode", None))} for s in scopes],
             "summary": {
                 "contract_value": revised_contract,
                 "original_contract_amount": original_contract,
                 "total_scope_amount": total_scope_amount,
+                "scope_adjustment": scope_adjustment,
                 "total_received": total_received,
                 "total_spent": total_spent,
                 "total_discount": total_discount,
@@ -2997,6 +3038,604 @@ async def ping():
 @app.get("/")
 async def root():
     return {"message": "Project Management API (SQL Version)"}
+
+# --- Global Search ---
+def _search_pattern(q: str) -> str:
+    return f"%{q.strip()}%"
+
+def _ilike_cols(pattern: str, *cols):
+    clauses = [cast(col, String).ilike(pattern) for col in cols if col is not None]
+    return or_(*clauses) if clauses else text("false")
+
+def _fmt_amount(amount) -> str:
+    try:
+        return f"₹{float(amount or 0):,.0f}"
+    except Exception:
+        return str(amount or "")
+
+def _fmt_date(value) -> str:
+    if not value:
+        return ""
+    if isinstance(value, datetime):
+        return value.strftime("%d %b %Y")
+    return str(value)[:10]
+
+def _enum_val(value):
+    return value.value if hasattr(value, "value") else (str(value) if value is not None else "")
+
+async def _allowed_modules(session: AsyncSession, user: User):
+    if (user.role or "").upper() == "ADMIN":
+        return None
+    result = await session.execute(
+        select(PermissionMapping).where(
+            PermissionMapping.role == user.role,
+            PermissionMapping.is_enabled == True,
+        )
+    )
+    return {p.module_id for p in result.scalars().all()}
+
+def _can_access(allowed, *module_ids: str) -> bool:
+    if allowed is None:
+        return True
+    return any(m in allowed for m in module_ids)
+
+@api_router.get("/search")
+async def global_search(
+    q: str = Query(..., min_length=1),
+    limit: int = Query(20, ge=1, le=50),
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
+    query = (q or "").strip()
+    if len(query) < 2:
+        raise HTTPException(status_code=400, detail="Query must be at least 2 characters")
+
+    pattern = _search_pattern(query)
+    allowed = await _allowed_modules(session, current_user)
+    groups = []
+
+    # Projects
+    if _can_access(allowed, "projects"):
+        result = await session.execute(
+            select(Project)
+            .where(_ilike_cols(
+                pattern,
+                Project.name,
+                Project.client_name,
+                Project.project_type,
+                Project.status,
+                Project.description,
+                Project.contract_amount,
+            ))
+            .order_by(Project.created_at.desc())
+            .limit(limit)
+        )
+        rows = result.scalars().all()
+        if rows:
+            groups.append({
+                "key": "projects",
+                "label": "Projects",
+                "results": [{
+                    "id": p.id,
+                    "type": "project",
+                    "title": p.name,
+                    "subtitle": f"{p.client_name} · {_enum_val(p.project_type)}",
+                    "meta": f"{_enum_val(p.status)} · {_fmt_amount(p.contract_amount)}",
+                    "page": "projects",
+                    "open": {"modal": "project-details", "id": p.id},
+                } for p in rows],
+            })
+
+    # Clients
+    if _can_access(allowed, "inquiries", "projects"):
+        result = await session.execute(
+            select(Customer)
+            .where(_ilike_cols(
+                pattern,
+                Customer.name,
+                Customer.contact_number,
+                Customer.email,
+                Customer.address,
+            ))
+            .order_by(Customer.created_at.desc())
+            .limit(limit)
+        )
+        rows = result.scalars().all()
+        if rows:
+            groups.append({
+                "key": "clients",
+                "label": "Clients",
+                "results": [{
+                    "id": c.id,
+                    "type": "customer",
+                    "title": c.name,
+                    "subtitle": c.contact_number or c.email or "",
+                    "meta": (c.address or "")[:80],
+                    "page": "inquiries",
+                    "open": {"modal": "customer", "id": c.id},
+                } for c in rows],
+            })
+
+    # Inquiries
+    if _can_access(allowed, "inquiries"):
+        result = await session.execute(
+            select(Inquiry, Customer)
+            .join(Customer, Customer.id == Inquiry.customer_id)
+            .where(or_(
+                _ilike_cols(
+                    pattern,
+                    Inquiry.service_requested,
+                    Inquiry.source,
+                    Inquiry.reference_by,
+                    Inquiry.description,
+                    Inquiry.status,
+                    Inquiry.project_type,
+                    Inquiry.approx_budget,
+                ),
+                Customer.name.ilike(pattern),
+                cast(Customer.contact_number, String).ilike(pattern),
+            ))
+            .order_by(Inquiry.created_at.desc())
+            .limit(limit)
+        )
+        rows = result.all()
+        if rows:
+            groups.append({
+                "key": "inquiries",
+                "label": "Inquiries",
+                "results": [{
+                    "id": inc.id,
+                    "type": "inquiry",
+                    "title": cust.name if cust else "Inquiry",
+                    "subtitle": f"{inc.service_requested or _enum_val(inc.project_type)} · {_enum_val(inc.source)}",
+                    "meta": f"{_enum_val(inc.status)} · {_fmt_date(inc.inquiry_date)}",
+                    "page": "inquiries",
+                    "open": {"modal": "inquiry", "id": inc.id},
+                } for inc, cust in rows],
+            })
+
+    # Agencies / Vendors
+    if _can_access(allowed, "vendors", "vendors-menu"):
+        result = await session.execute(
+            select(Vendor)
+            .where(_ilike_cols(
+                pattern,
+                Vendor.name,
+                Vendor.contact_number,
+                Vendor.email,
+                Vendor.address,
+            ))
+            .order_by(Vendor.created_at.desc())
+            .limit(limit)
+        )
+        rows = result.scalars().all()
+        if rows:
+            groups.append({
+                "key": "agencies",
+                "label": "Agencies",
+                "results": [{
+                    "id": v.id,
+                    "type": "vendor",
+                    "title": v.name,
+                    "subtitle": v.contact_number or v.email or "",
+                    "meta": (v.address or "")[:80],
+                    "page": "vendors",
+                    "open": {"modal": "vendor", "id": v.id},
+                } for v in rows],
+            })
+
+    # Transactions (payments + staff tx + loan repayments)
+    tx_results = []
+    if _can_access(allowed, "customer-payments", "projects"):
+        result = await session.execute(
+            select(CustomerPayment, Project)
+            .join(Project, Project.id == CustomerPayment.project_id)
+            .where(_ilike_cols(
+                pattern,
+                CustomerPayment.amount,
+                CustomerPayment.payment_mode,
+                CustomerPayment.description,
+                CustomerPayment.receipt_number,
+                Project.name,
+                Project.client_name,
+            ))
+            .order_by(CustomerPayment.payment_date.desc())
+            .limit(limit)
+        )
+        for pay, proj in result.all():
+            tx_results.append({
+                "id": pay.id,
+                "type": "customer_payment",
+                "title": f"Client payment · {_fmt_amount(pay.amount)}",
+                "subtitle": f"{proj.name} · {proj.client_name}",
+                "meta": f"{_fmt_date(pay.payment_date)} · {_enum_val(pay.payment_mode)}"
+                        + (f" · {pay.receipt_number}" if pay.receipt_number else ""),
+                "page": "customer-payments",
+                "open": {"modal": "customer-payment", "id": pay.id},
+            })
+
+    if _can_access(allowed, "vendor-payments", "vendors", "vendors-menu"):
+        result = await session.execute(
+            select(VendorPayment, Vendor, Project)
+            .join(Vendor, Vendor.id == VendorPayment.vendor_id)
+            .join(Project, Project.id == VendorPayment.project_id)
+            .where(_ilike_cols(
+                pattern,
+                VendorPayment.amount,
+                VendorPayment.payment_mode,
+                VendorPayment.description,
+                VendorPayment.invoice_number,
+                Vendor.name,
+                Project.name,
+            ))
+            .order_by(VendorPayment.payment_date.desc())
+            .limit(limit)
+        )
+        for pay, vend, proj in result.all():
+            tx_results.append({
+                "id": pay.id,
+                "type": "vendor_payment",
+                "title": f"Agency payment · {_fmt_amount(pay.amount)}",
+                "subtitle": f"{vend.name} · {proj.name}",
+                "meta": f"{_fmt_date(pay.payment_date)} · {_enum_val(pay.payment_mode)}"
+                        + (f" · {pay.invoice_number}" if pay.invoice_number else ""),
+                "page": "vendor-payments",
+                "open": {"modal": "vendor-payment", "id": pay.id},
+            })
+
+    if _can_access(allowed, "staff-menu", "staff", "partner-menu", "employees"):
+        result = await session.execute(
+            select(StaffTransaction)
+            .where(_ilike_cols(
+                pattern,
+                StaffTransaction.person_name,
+                StaffTransaction.transaction_type,
+                StaffTransaction.amount,
+                StaffTransaction.description,
+                StaffTransaction.reference_number,
+                StaffTransaction.paid_by,
+                StaffTransaction.ledger_type,
+            ))
+            .order_by(StaffTransaction.transaction_date.desc())
+            .limit(limit)
+        )
+        for tx in result.scalars().all():
+            page = "staff-cash" if (tx.ledger_type or "").upper() == "CASH" else "staff-advances"
+            tx_results.append({
+                "id": tx.id,
+                "type": "staff_transaction",
+                "title": f"{_enum_val(tx.transaction_type)} · {_fmt_amount(tx.amount)}",
+                "subtitle": tx.person_name or tx.paid_by or "Staff transaction",
+                "meta": f"{_fmt_date(tx.transaction_date)}"
+                        + (f" · {tx.reference_number}" if tx.reference_number else ""),
+                "page": page,
+                "open": {"modal": "staff-transaction", "id": tx.id},
+            })
+
+    if _can_access(allowed, "personal-loans"):
+        result = await session.execute(
+            select(LoanRepayment, PersonalLoan)
+            .join(PersonalLoan, PersonalLoan.id == LoanRepayment.loan_id)
+            .where(_ilike_cols(
+                pattern,
+                LoanRepayment.amount,
+                LoanRepayment.payment_mode,
+                LoanRepayment.type,
+                LoanRepayment.person_name,
+                LoanRepayment.notes,
+                PersonalLoan.person_name,
+            ))
+            .order_by(LoanRepayment.repayment_date.desc())
+            .limit(limit)
+        )
+        for rep, loan in result.all():
+            tx_results.append({
+                "id": rep.id,
+                "type": "loan_repayment",
+                "title": f"Loan repayment · {_fmt_amount(rep.amount)}",
+                "subtitle": rep.person_name or loan.person_name,
+                "meta": f"{_fmt_date(rep.repayment_date)} · {_enum_val(rep.payment_mode)}",
+                "page": "personal-loans",
+                "open": {"modal": "loan-details", "id": loan.id},
+            })
+
+    if tx_results:
+        groups.append({
+            "key": "transactions",
+            "label": "Transactions",
+            "results": tx_results[:limit],
+        })
+
+    # Expenses
+    exp_results = []
+    if _can_access(allowed, "general-expenses", "expenses"):
+        result = await session.execute(
+            select(GeneralExpense)
+            .where(_ilike_cols(
+                pattern,
+                GeneralExpense.title,
+                GeneralExpense.amount,
+                GeneralExpense.category,
+                GeneralExpense.description,
+                GeneralExpense.payment_mode,
+                GeneralExpense.paid_by,
+            ))
+            .order_by(GeneralExpense.date.desc())
+            .limit(limit)
+        )
+        for e in result.scalars().all():
+            exp_results.append({
+                "id": e.id,
+                "type": "general_expense",
+                "title": e.title,
+                "subtitle": f"{_enum_val(e.category)} · {_fmt_amount(e.amount)}",
+                "meta": _fmt_date(e.date),
+                "page": "general-expenses",
+                "open": {"modal": "general-expense", "id": e.id},
+            })
+
+    if _can_access(allowed, "loose-expenses", "vendors-menu", "vendors", "expenses"):
+        result = await session.execute(
+            select(LooseExpense, Project)
+            .join(Project, Project.id == LooseExpense.project_id)
+            .where(_ilike_cols(
+                pattern,
+                LooseExpense.vendor_name,
+                LooseExpense.amount,
+                LooseExpense.category,
+                LooseExpense.description,
+                Project.name,
+            ))
+            .order_by(LooseExpense.date.desc())
+            .limit(limit)
+        )
+        for e, proj in result.all():
+            exp_results.append({
+                "id": e.id,
+                "type": "loose_expense",
+                "title": f"{e.vendor_name} · {_fmt_amount(e.amount)}",
+                "subtitle": f"{proj.name} · {e.category}",
+                "meta": _fmt_date(e.date),
+                "page": "loose-expenses",
+                "open": {"modal": "loose-expense", "id": e.id},
+            })
+
+    if _can_access(allowed, "service-expenses", "expenses"):
+        result = await session.execute(
+            select(ServiceExpense)
+            .where(_ilike_cols(
+                pattern,
+                ServiceExpense.service_name,
+                ServiceExpense.vendor_name,
+                ServiceExpense.amount,
+                ServiceExpense.category,
+                ServiceExpense.description,
+                ServiceExpense.paid_by,
+            ))
+            .order_by(ServiceExpense.date.desc())
+            .limit(limit)
+        )
+        for e in result.scalars().all():
+            exp_results.append({
+                "id": e.id,
+                "type": "service_expense",
+                "title": e.service_name,
+                "subtitle": f"{e.vendor_name or e.category} · {_fmt_amount(e.amount)}",
+                "meta": _fmt_date(e.date),
+                "page": "service-expenses",
+                "open": {"modal": "service-expense", "id": e.id},
+            })
+
+    if exp_results:
+        groups.append({
+            "key": "expenses",
+            "label": "Expenses",
+            "results": exp_results[:limit],
+        })
+
+    # Staff
+    if _can_access(allowed, "staff-menu", "staff", "partner-menu", "employees"):
+        result = await session.execute(
+            select(Staff)
+            .where(_ilike_cols(
+                pattern,
+                Staff.name,
+                Staff.contact_number,
+                Staff.email,
+                Staff.designation,
+                Staff.staff_type,
+                Staff.address,
+            ))
+            .order_by(Staff.name.asc())
+            .limit(limit)
+        )
+        rows = result.scalars().all()
+        if rows:
+            groups.append({
+                "key": "staff",
+                "label": "Staff & Partners",
+                "results": [{
+                    "id": s.id,
+                    "type": "staff",
+                    "title": s.name,
+                    "subtitle": f"{_enum_val(s.staff_type)} · {s.designation or s.contact_number or ''}",
+                    "meta": s.email or s.contact_number or "",
+                    "page": "partner-master" if _enum_val(s.staff_type) == "PARTNER" else "employees",
+                    "open": {"modal": "staff", "id": s.id},
+                } for s in rows],
+            })
+
+    # Loans
+    if _can_access(allowed, "personal-loans"):
+        result = await session.execute(
+            select(PersonalLoan)
+            .where(_ilike_cols(
+                pattern,
+                PersonalLoan.person_name,
+                PersonalLoan.loan_type,
+                PersonalLoan.amount,
+                PersonalLoan.purpose,
+                PersonalLoan.contact_number,
+                PersonalLoan.address,
+                PersonalLoan.status,
+                PersonalLoan.notes,
+            ))
+            .order_by(PersonalLoan.given_date.desc())
+            .limit(limit)
+        )
+        rows = result.scalars().all()
+        if rows:
+            groups.append({
+                "key": "loans",
+                "label": "Loans & Help",
+                "results": [{
+                    "id": loan.id,
+                    "type": "personal_loan",
+                    "title": loan.person_name,
+                    "subtitle": f"{_enum_val(loan.loan_type)} · {_fmt_amount(loan.amount)}",
+                    "meta": f"{_enum_val(loan.status)} · {_fmt_date(loan.given_date)}",
+                    "page": "personal-loans",
+                    "open": {"modal": "loan-details", "id": loan.id},
+                } for loan in rows],
+            })
+
+    return {"query": query, "groups": groups}
+
+# --- Database Backup helpers & admin APIs ---
+PROJECT_ROOT = ROOT_DIR.parent
+BACKUP_DIR = PROJECT_ROOT / "backup"
+BACKUP_FILENAME_RE = re.compile(r"^aemje_architect_db_\d{8}_\d{6}\.backup$")
+
+def get_backup_dir() -> Path:
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    return BACKUP_DIR
+
+def resolve_pg_dump() -> Path:
+    candidates = [
+        Path(r"C:\Program Files\PostgreSQL\18\bin\pg_dump.exe"),
+        Path(r"C:\Program Files\PostgreSQL\17\bin\pg_dump.exe"),
+        Path(r"C:\Program Files\PostgreSQL\16\bin\pg_dump.exe"),
+    ]
+    for path in candidates:
+        if path.exists():
+            return path
+    which = shutil.which("pg_dump")
+    if which:
+        return Path(which)
+    raise HTTPException(
+        status_code=500,
+        detail="pg_dump not found. Install PostgreSQL client tools or set PATH.",
+    )
+
+def parse_database_url():
+    raw = os.environ.get("DATABASE_URL") or DATABASE_URL
+    # postgresql+asyncpg://user:pass@host:port/dbname
+    m = re.match(
+        r"postgresql(?:\+asyncpg)?://([^:]+):([^@]+)@([^:/]+)(?::(\d+))?/([^?\s]+)",
+        raw.strip().strip('"'),
+    )
+    if not m:
+        raise HTTPException(status_code=500, detail="Invalid DATABASE_URL for backup")
+    user, password, host, port, dbname = m.groups()
+    return {
+        "user": urllib.parse.unquote(user),
+        "password": urllib.parse.unquote(password),
+        "host": host,
+        "port": port or "5432",
+        "dbname": dbname,
+    }
+
+def safe_backup_path(filename: str) -> Path:
+    name = Path(filename).name
+    if not BACKUP_FILENAME_RE.match(name):
+        raise HTTPException(status_code=400, detail="Invalid backup filename")
+    path = (get_backup_dir() / name).resolve()
+    if path.parent != get_backup_dir().resolve():
+        raise HTTPException(status_code=400, detail="Invalid backup path")
+    return path
+
+@api_router.get("/admin/backups")
+async def list_backups(admin_user: User = Depends(get_admin_user)):
+    backup_dir = get_backup_dir()
+    files = []
+    for path in backup_dir.glob("*.backup"):
+        if not BACKUP_FILENAME_RE.match(path.name):
+            continue
+        stat = path.stat()
+        files.append({
+            "filename": path.name,
+            "size": stat.st_size,
+            "modified_at": datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds"),
+        })
+    files.sort(key=lambda f: f["modified_at"], reverse=True)
+    return files
+
+@api_router.post("/admin/backups")
+async def create_backup(admin_user: User = Depends(get_admin_user)):
+    pg_dump = resolve_pg_dump()
+    db = parse_database_url()
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"aemje_architect_db_{stamp}.backup"
+    out_path = get_backup_dir() / filename
+
+    env = os.environ.copy()
+    env["PGPASSWORD"] = db["password"]
+    try:
+        result = subprocess.run(
+            [
+                str(pg_dump),
+                "-U", db["user"],
+                "-h", db["host"],
+                "-p", db["port"],
+                "-d", db["dbname"],
+                "-F", "c",
+                "-f", str(out_path),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired:
+        if out_path.exists():
+            out_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail="Backup timed out")
+    except Exception as e:
+        if out_path.exists():
+            out_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail=f"Backup failed: {e}")
+
+    if result.returncode != 0 or not out_path.exists():
+        err = (result.stderr or result.stdout or "unknown error").strip()
+        if out_path.exists():
+            out_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail=f"pg_dump failed: {err}")
+
+    stat = out_path.stat()
+    return {
+        "filename": filename,
+        "size": stat.st_size,
+        "created_at": datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds"),
+    }
+
+@api_router.get("/admin/backups/{filename}")
+async def download_backup(filename: str, admin_user: User = Depends(get_admin_user)):
+    path = safe_backup_path(filename)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Backup not found")
+    return FileResponse(
+        path=str(path),
+        filename=path.name,
+        media_type="application/octet-stream",
+    )
+
+@api_router.delete("/admin/backups/{filename}")
+async def delete_backup(filename: str, admin_user: User = Depends(get_admin_user)):
+    path = safe_backup_path(filename)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Backup not found")
+    path.unlink()
+    return {"message": "Backup deleted", "filename": filename}
 
 @api_router.post("/admin/restart")
 async def restart_server():

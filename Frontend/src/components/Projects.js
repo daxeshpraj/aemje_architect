@@ -9,7 +9,7 @@ import ProjectLedger from "./ProjectLedger";
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
 
-const Projects = ({ onUpdate, onBack, canGoBack }) => {
+const Projects = ({ onUpdate, onBack, canGoBack, openTarget, onOpenTargetConsumed }) => {
   const [projects, setProjects] = useState([]);
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -29,6 +29,15 @@ const Projects = ({ onUpdate, onBack, canGoBack }) => {
   useEffect(() => {
     fetchProjects();
   }, []);
+
+  useEffect(() => {
+    if (!openTarget || openTarget.page !== "projects" || loading) return;
+    if (openTarget.modal === "project-details" && openTarget.id) {
+      const project = projects.find((p) => p.id === openTarget.id);
+      if (project) setSelectedProject(project);
+      onOpenTargetConsumed?.();
+    }
+  }, [openTarget, projects, loading]);
 
   const fetchProjects = async () => {
     try {

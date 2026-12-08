@@ -9,12 +9,13 @@ import { generateInquiryPDF } from "../utils/pdfGenerator";
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
 
-const Inquiries = () => {
+const Inquiries = ({ openTarget, onOpenTargetConsumed }) => {
   const [inquiries, setInquiries] = useState([]);
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isCustomerMasterOpen, setIsCustomerMasterOpen] = useState(false);
   const [editingInquiry, setEditingInquiry] = useState(null);
+  const [openCustomerId, setOpenCustomerId] = useState(null);
   
   // Filters
   const [searchTerm, setSearchTerm] = useState("");
@@ -24,6 +25,22 @@ const Inquiries = () => {
   useEffect(() => {
     fetchInquiries();
   }, []);
+
+  useEffect(() => {
+    if (!openTarget || openTarget.page !== "inquiries" || loading) return;
+    if (openTarget.modal === "inquiry" && openTarget.id) {
+      const inquiry = inquiries.find((i) => i.id === openTarget.id);
+      if (inquiry) {
+        setEditingInquiry(inquiry);
+        setIsModalOpen(true);
+      }
+      onOpenTargetConsumed?.();
+    } else if (openTarget.modal === "customer" && openTarget.id) {
+      setOpenCustomerId(openTarget.id);
+      setIsCustomerMasterOpen(true);
+      onOpenTargetConsumed?.();
+    }
+  }, [openTarget, inquiries, loading]);
 
   const fetchInquiries = async () => {
     try {
@@ -296,7 +313,8 @@ const Inquiries = () => {
       )}
       {isCustomerMasterOpen && (
         <CustomerMasterModal 
-          onClose={() => setIsCustomerMasterOpen(false)} 
+          onClose={() => { setIsCustomerMasterOpen(false); setOpenCustomerId(null); }}
+          initialCustomerId={openCustomerId}
         />
       )}
     </div>

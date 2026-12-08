@@ -8,6 +8,32 @@ const API = `${BACKEND_URL}/api`;
 
 const DEFAULT_SCOPES = ["Civil Project", "Interior Project", "Structure Project", "Electrical Project", "Plumbing Project"];
 
+function parseScopeAmount(raw) {
+  const text = String(raw ?? "").trim().replace(/,/g, "");
+  if (!text || text === "+" || text === "-") {
+    return { contract_amount: 0, amount_mode: "text", impact: 0 };
+  }
+  if (text.startsWith("+")) {
+    const amount = Math.abs(parseFloat(text.slice(1)) || 0);
+    return { contract_amount: amount, amount_mode: "add", impact: amount };
+  }
+  if (text.startsWith("-")) {
+    const amount = Math.abs(parseFloat(text.slice(1)) || 0);
+    return { contract_amount: amount, amount_mode: "deduct", impact: -amount };
+  }
+  const amount = Math.abs(parseFloat(text) || 0);
+  return { contract_amount: amount, amount_mode: "text", impact: 0 };
+}
+
+function scopeAmountToInput(scope) {
+  const amount = Math.abs(parseFloat(scope.contract_amount) || 0);
+  const mode = scope.amount_mode || "text";
+  if (!amount) return "";
+  if (mode === "add") return `+${amount}`;
+  if (mode === "deduct") return `-${amount}`;
+  return String(amount);
+}
+
 const ProjectModal = ({ project, onClose }) => {
   const [formData, setFormData] = useState({
     name: "",
@@ -38,7 +64,7 @@ const ProjectModal = ({ project, onClose }) => {
       if (project.scopes && project.scopes.length > 0) {
         setScopes(project.scopes.map(s => ({
           name: s.name,
-          amount: Math.abs(parseFloat(s.contract_amount) || 0).toString(),
+          amount: scopeAmountToInput(s),
           enabled: true
         })));
       } else {
@@ -49,14 +75,14 @@ const ProjectModal = ({ project, onClose }) => {
     }
   }, [project]);
 
-  const totalScopeAmount = useMemo(() => {
+  const scopeImpact = useMemo(() => {
     return scopes
       .filter(s => s.enabled)
-      .reduce((sum, s) => sum + (Math.abs(parseFloat(s.amount)) || 0), 0);
+      .reduce((sum, s) => sum + parseScopeAmount(s.amount).impact, 0);
   }, [scopes]);
 
   const originalContract = parseFloat(formData.contract_amount) || 0;
-  const netAfterScopes = originalContract - totalScopeAmount;
+  const netAfterScopes = originalContract + scopeImpact;
 
   const formatCurrency = (amount) =>
     new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 }).format(amount || 0);
@@ -100,10 +126,14 @@ const ProjectModal = ({ project, onClose }) => {
         return;
       }
 
-      const activeScopes = scopes.filter(s => s.enabled).map(s => ({
-          name: s.name,
-          contract_amount: Math.abs(parseFloat(s.amount) || 0)
-      }));
+      const activeScopes = scopes.filter(s => s.enabled).map(s => {
+          const parsed = parseScopeAmount(s.amount);
+          return {
+            name: s.name,
+            contract_amount: parsed.contract_amount,
+            amount_mode: parsed.amount_mode
+          };
+      });
 
       const payload = {
         ...formData,
@@ -167,10 +197,10 @@ const ProjectModal = ({ project, onClose }) => {
                 <div>
                   <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Total Contract (₹)</label>
                   <input type="number" step="0.01" min="0" value={formData.contract_amount} onChange={(e) => setFormData({ ...formData, contract_amount: e.target.value })} className="w-full px-4 py-2 bg-gray-50 border border-gray-200 rounded-lg text-sm font-bold text-slate-900" />
-                  {totalScopeAmount > 0 && (
+                  {scopeImpact !== 0 && (
                     <p className="text-[11px] mt-1.5 text-slate-600">
                       After scopes: <span className={`font-bold ${netAfterScopes < 0 ? "text-red-600" : "text-slate-900"}`}>{formatCurrency(netAfterScopes)}</span>
-                      <span className="text-gray-400"> (−{formatCurrency(totalScopeAmount)})</span>
+                      <span className="text-gray-400"> ({scopeImpact > 0 ? "+" : "−"}{formatCurrency(Math.abs(scopeImpact))})</span>
                     </p>
                   )}
                 </div>
@@ -181,7 +211,7 @@ const ProjectModal = ({ project, onClose }) => {
             <div className="flex justify-between items-center">
                <div>
                  <h3 className="text-sm font-bold text-gray-400 uppercase tracking-wider">Project Bifurcation (Scopes)</h3>
-                 <p className="text-[11px] text-gray-400 mt-0.5">Amounts deduct from Total Contract and appear in Agency Ledger under the scope name (no agency mapping)</p>
+                 <p className="text-[11px] text-gray-400 mt-0.5">A plain number is a note only. Start with + to add, or - to deduct, from Total Contract.</p>
                </div>
                <button type="button" onClick={addCustomScope} className="text-xs flex items-center gap-1 text-slate-900 hover:underline font-bold">
                  <Plus className="w-3 h-3" /> Add Custom Scope
@@ -203,13 +233,12 @@ const ProjectModal = ({ project, onClose }) => {
                     <div className="flex items-center gap-2">
                        <span className="text-gray-400 text-xs">₹</span>
                        <input 
-                         type="number"
-                         min="0"
-                         step="0.01"
-                         placeholder="Amount" 
+                         type="text"
+                         inputMode="decimal"
+                         placeholder="123, +123, or -123" 
                          value={scope.amount} 
                          onChange={(e) => updateScopeAmount(index, e.target.value)}
-                         className="w-32 px-3 py-1.5 border border-gray-200 rounded text-sm outline-none focus:border-slate-900"
+                         className="w-36 px-3 py-1.5 border border-gray-200 rounded text-sm outline-none focus:border-slate-900"
                        />
                        <button type="button" onClick={() => removeScope(index)} className="p-1 text-red-400 hover:text-red-600 transition-colors">
                          <Trash2 className="w-4 h-4" />
@@ -219,10 +248,12 @@ const ProjectModal = ({ project, onClose }) => {
                 </div>
               ))}
               {scopes.length === 0 && <p className="text-xs text-center text-gray-400 italic">No scopes defined.</p>}
-              {totalScopeAmount > 0 && (
+              {scopeImpact !== 0 && (
                 <div className="flex justify-between items-center pt-2 border-t border-gray-200 text-xs font-semibold">
-                  <span className="text-gray-500 uppercase tracking-wider">Total Bifurcated</span>
-                  <span className="text-red-600">− {formatCurrency(totalScopeAmount)}</span>
+                  <span className="text-gray-500 uppercase tracking-wider">Contract impact</span>
+                  <span className={scopeImpact < 0 ? "text-red-600" : "text-green-700"}>
+                    {scopeImpact > 0 ? "+" : "−"} {formatCurrency(Math.abs(scopeImpact))}
+                  </span>
                 </div>
               )}
             </div>

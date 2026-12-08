@@ -9,7 +9,7 @@ import { FileSpreadsheet } from 'lucide-react';
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
 
-const ServiceExpenses = ({ onUpdate, onBack, canGoBack }) => {
+const ServiceExpenses = ({ onUpdate, onBack, canGoBack, openTarget, onOpenTargetConsumed }) => {
   const [expenses, setExpenses] = useState([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState("");
@@ -25,6 +25,18 @@ const ServiceExpenses = ({ onUpdate, onBack, canGoBack }) => {
   useEffect(() => {
     fetchExpenses();
   }, []);
+
+  useEffect(() => {
+    if (!openTarget || openTarget.page !== "service-expenses" || loading) return;
+    if (openTarget.modal === "service-expense" && openTarget.id) {
+      const expense = expenses.find((e) => e.id === openTarget.id);
+      if (expense) {
+        setSelectedExpense(expense);
+        setIsModalOpen(true);
+      }
+      onOpenTargetConsumed?.();
+    }
+  }, [openTarget, expenses, loading]);
 
   const fetchExpenses = async () => {
     setLoading(true);
