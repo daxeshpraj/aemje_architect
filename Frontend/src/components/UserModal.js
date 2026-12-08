@@ -2,6 +2,7 @@ import { useState, useEffect } from "react";
 import axios from "axios";
 import { toast } from "sonner";
 import { X, Eye, EyeOff, User as UserIcon, Upload, Loader2 } from "lucide-react";
+import { getFileUrl } from "@/lib/utils";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
@@ -51,11 +52,11 @@ const UserModal = ({ user, onClose, onUpdate }) => {
 
     try {
       setUploading(true);
-      const response = await axios.post(`${API}/upload`, uploadData);
+      const response = await axios.post(`${API}/upload?folder=general`, uploadData);
       setFormData({ ...formData, profile_image: response.data.url });
       toast.success("Profile image uploaded");
     } catch (error) {
-      toast.error("Failed to upload image");
+      toast.error(error.response?.data?.detail || "Failed to upload image");
     } finally {
       setUploading(false);
     }
@@ -101,7 +102,7 @@ const UserModal = ({ user, onClose, onUpdate }) => {
             <div className="relative group">
               <div className="w-20 h-20 rounded-full bg-slate-100 dark:bg-slate-800 border-2 border-slate-200 dark:border-slate-700 flex items-center justify-center overflow-hidden">
                 {formData.profile_image ? (
-                  <img src={`/api${formData.profile_image}`} alt="Profile" className="w-full h-full object-cover" />
+                  <img src={getFileUrl(formData.profile_image)} alt="Profile" className="w-full h-full object-cover" />
                 ) : (
                   <UserIcon className="w-10 h-10 text-slate-400" />
                 )}

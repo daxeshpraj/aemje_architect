@@ -1,6 +1,5 @@
 from fastapi import FastAPI, APIRouter, HTTPException, Depends, UploadFile, File, Query
 from fastapi.security import OAuth2PasswordBearer
-from fastapi.staticfiles import StaticFiles
 import shutil
 
 from fastapi.responses import JSONResponse, FileResponse
@@ -315,10 +314,41 @@ pwd_context = CryptContext(schemes=["bcrypt", "pbkdf2_sha256"], deprecated="auto
 
 
 
-# Static files (uploads)
+# Uploads (served via GET /api/uploads/..., not StaticFiles)
 UPLOAD_DIR = ROOT_DIR / "uploads"
 UPLOAD_DIR.mkdir(exist_ok=True)
-app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
+UPLOAD_FOLDERS = {"general", "selfies", "tasks", "visits", "logos"}
+UPLOAD_MAX_BYTES = 10 * 1024 * 1024
+UPLOAD_ALLOWED = {
+    "jpg": {"ext": ".jpg", "content_types": {"image/jpeg", "image/jpg"}},
+    "jpeg": {"ext": ".jpeg", "content_types": {"image/jpeg", "image/jpg"}},
+    "png": {"ext": ".png", "content_types": {"image/png"}},
+    "webp": {"ext": ".webp", "content_types": {"image/webp"}},
+    "pdf": {"ext": ".pdf", "content_types": {"application/pdf"}},
+    "xlsx": {
+        "ext": ".xlsx",
+        "content_types": {
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/octet-stream",
+        },
+    },
+    "docx": {
+        "ext": ".docx",
+        "content_types": {
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/octet-stream",
+        },
+    },
+}
+UPLOAD_MEDIA_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".pdf": "application/pdf",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
 
 # Enums
 class Role(str, Enum):
@@ -758,6 +788,48 @@ async def get_admin_user(current_user: User = Depends(get_current_user)):
     if current_user.role != Role.ADMIN:
         raise HTTPException(status_code=403, detail="Not enough permissions")
     return current_user
+
+
+async def resolve_user_from_token(token: Optional[str], session: AsyncSession) -> User:
+    credentials_exception = HTTPException(
+        status_code=401,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    if not token:
+        raise credentials_exception
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        username: str = payload.get("sub")
+        if username is None:
+            raise credentials_exception
+    except JWTError:
+        raise credentials_exception
+
+    statement = select(User).where(User.username == username)
+    result = await session.execute(statement)
+    user = result.scalar_one_or_none()
+    if user is None:
+        raise credentials_exception
+    return user
+
+
+def resolve_safe_upload_path(file_path: str) -> Path:
+    raw = (file_path or "").replace("\\", "/").strip()
+    if raw.startswith("/") or raw.startswith("\\") or Path(raw).is_absolute():
+        raise HTTPException(status_code=404, detail="File not found")
+    parts = [p for p in raw.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        raise HTTPException(status_code=404, detail="File not found")
+    upload_root = UPLOAD_DIR.resolve()
+    candidate = (UPLOAD_DIR.joinpath(*parts)).resolve()
+    try:
+        candidate.relative_to(upload_root)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="File not found")
+    if not candidate.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    return candidate
 
 
 # Pydantic models for API Input
@@ -1346,15 +1418,74 @@ async def delete_purchase(purchase_id: str, session: AsyncSession = Depends(get_
     return {"message": "Purchase deleted successfully"}
 
 @api_router.post("/upload")
-async def upload_file(file: UploadFile = File(...), current_user: User = Depends(get_current_user)):
-    file_extension = Path(file.filename).suffix
-    new_filename = f"{uuid.uuid4()}{file_extension}"
-    file_path = UPLOAD_DIR / new_filename
-    
+async def upload_file(
+    file: UploadFile = File(...),
+    folder: str = Query("general"),
+    current_user: User = Depends(get_current_user),
+):
+    folder_name = (folder or "general").strip().lower()
+    if folder_name not in UPLOAD_FOLDERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid folder. Allowed: {', '.join(sorted(UPLOAD_FOLDERS))}",
+        )
+
+    original_name = file.filename or ""
+    raw_ext = Path(original_name).suffix.lower().lstrip(".")
+    allowed = UPLOAD_ALLOWED.get(raw_ext)
+    if not allowed:
+        raise HTTPException(
+            status_code=400,
+            detail="File type not allowed. Allowed: jpg, jpeg, png, webp, pdf, xlsx, docx",
+        )
+
+    content_type = (file.content_type or "").split(";")[0].strip().lower()
+    if content_type not in allowed["content_types"]:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Content type '{content_type or 'missing'}' does not match extension '.{raw_ext}'",
+        )
+
+    data = await file.read()
+    if len(data) > UPLOAD_MAX_BYTES:
+        raise HTTPException(status_code=400, detail="File too large. Maximum size is 10 MB")
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty file")
+
+    safe_ext = allowed["ext"]
+    new_filename = f"{uuid.uuid4()}{safe_ext}"
+    target_dir = UPLOAD_DIR / folder_name
+    target_dir.mkdir(parents=True, exist_ok=True)
+    file_path = target_dir / new_filename
     with file_path.open("wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
-    
-    return {"url": f"/uploads/{new_filename}", "filename": new_filename}
+        buffer.write(data)
+
+    relative_name = f"{folder_name}/{new_filename}"
+    return {"url": f"/uploads/{relative_name}", "filename": relative_name}
+
+
+@api_router.get("/uploads/{file_path:path}")
+async def get_uploaded_file(
+    file_path: str,
+    token: Optional[str] = Query(None),
+    bearer: Optional[str] = Depends(oauth2_scheme),
+    session: AsyncSession = Depends(get_session),
+):
+    safe_path = resolve_safe_upload_path(file_path)
+    relative = safe_path.relative_to(UPLOAD_DIR.resolve()).as_posix()
+    parts = relative.split("/")
+
+    is_logo = len(parts) >= 2 and parts[0] == "logos"
+    is_selfie = len(parts) >= 2 and parts[0] == "selfies"
+
+    if not is_logo:
+        auth_token = bearer or token
+        user = await resolve_user_from_token(auth_token, session)
+        if is_selfie and user.role != Role.ADMIN:
+            raise HTTPException(status_code=403, detail="Not enough permissions")
+
+    media_type = UPLOAD_MEDIA_TYPES.get(safe_path.suffix.lower(), "application/octet-stream")
+    return FileResponse(safe_path, media_type=media_type, filename=safe_path.name)
 
 # Loose Expenses (Misc Project Expenses)
 @api_router.post("/loose-expenses")
@@ -3578,8 +3709,6 @@ async def restart_server():
     # Force process exit. IIS will restart it automatically.
     import os
     os._exit(0)
-
-app.mount("/uploads", StaticFiles(directory=str(ROOT_DIR / "uploads")), name="uploads")
 
 app.include_router(api_router, prefix="/api")
 app.include_router(api_router, prefix="")

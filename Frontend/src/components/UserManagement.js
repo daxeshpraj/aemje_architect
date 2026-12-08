@@ -3,6 +3,7 @@ import axios from "axios";
 import { toast } from "sonner";
 import { UserPlus, Edit2, Trash2, Shield, User as UserIcon, Loader2, RefreshCcw, HardHat } from "lucide-react";
 import UserModal from "./UserModal";
+import { getFileUrl } from "@/lib/utils";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
@@ -130,7 +131,7 @@ const UserManagement = () => {
                     <div className="flex items-center space-x-3">
                       <div className="w-10 h-10 rounded-full border-2 border-slate-100 dark:border-slate-800 overflow-hidden flex-shrink-0 flex items-center justify-center bg-slate-50 dark:bg-slate-900/30">
                         {user.profile_image ? (
-                          <img src={`/api${user.profile_image}`} alt={user.full_name} className="w-full h-full object-cover" />
+                          <img src={getFileUrl(user.profile_image)} alt={user.full_name} className="w-full h-full object-cover" />
                         ) : (
                           <span className="text-slate-900 dark:text-slate-500 font-bold text-sm">{user.full_name.charAt(0)}</span>
                         )}

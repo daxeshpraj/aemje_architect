@@ -2,9 +2,9 @@ import { useState, useEffect } from "react";
 import axios from "axios";
 import { toast } from "sonner";
 import { X, Upload, Camera, Loader2, Image as ImageIcon } from "lucide-react";
+import { getFileUrl } from "@/lib/utils";
 
 const API = `/api`;
-const UPLOADS_BASE = `/api`; 
 
 const PurchaseModal = ({ purchase, projects, onClose, onUpdate }) => {
   const [formData, setFormData] = useState({
@@ -45,11 +45,11 @@ const PurchaseModal = ({ purchase, projects, onClose, onUpdate }) => {
 
     try {
       setUploading(true);
-      const response = await axios.post(`${API}/upload`, uploadData);
+      const response = await axios.post(`${API}/upload?folder=general`, uploadData);
       setFormData({ ...formData, image_url: response.data.url });
       toast.success("Image uploaded successfully");
     } catch (error) {
-      toast.error("Failed to upload image");
+      toast.error(error.response?.data?.detail || "Failed to upload image");
     } finally {
       setUploading(false);
     }
@@ -94,7 +94,7 @@ const PurchaseModal = ({ purchase, projects, onClose, onUpdate }) => {
             }`}>
               {formData.image_url ? (
                 <div className="relative w-full h-full">
-                  <img src={`${UPLOADS_BASE}${formData.image_url}`} alt="Preview" className="w-full h-full object-cover" />
+                  <img src={getFileUrl(formData.image_url)} alt="Preview" className="w-full h-full object-cover" />
                   <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-2">
                     <label className="p-2 bg-white text-slate-900 rounded-lg cursor-pointer hover:bg-gray-100 transition-colors">
                       <Camera className="w-5 h-5" />

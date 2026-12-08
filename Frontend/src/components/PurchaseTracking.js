@@ -22,9 +22,9 @@ import {
   Clock
 } from "lucide-react";
 import PurchaseModal from "./PurchaseModal";
+import { getFileUrl } from "@/lib/utils";
 
-const API = `/api`; 
-const UPLOADS_BASE = `/api`; 
+const API = `/api`;
 
 const PurchaseTracking = () => {
   const [purchases, setPurchases] = useState([]);
@@ -230,7 +230,7 @@ const PurchaseTracking = () => {
               <X className="w-8 h-8" />
             </button>
             <img 
-              src={`${UPLOADS_BASE}${selectedImage}`} 
+              src={getFileUrl(selectedImage)} 
               alt="Purchase Attachment" 
               className="w-full h-auto max-h-[85vh] object-contain rounded-2xl shadow-2xl border-4 border-white/10"
               onError={(e) => {
