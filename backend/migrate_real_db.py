@@ -1,14 +1,19 @@
+import os
+from pathlib import Path
+from dotenv import load_dotenv
 import asyncio
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy import text
 
 # Try with emergent_db
-REAL_DB_URL = "postgresql+asyncpg://postgres:Daxesh%249173@localhost:5432/emergent_db"
-
+load_dotenv(Path(__file__).resolve().parent / ".env")
+DATABASE_URL = os.environ.get("DATABASE_URL")
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL is required. Set it in backend/.env")
 async def migrate_real_db():
-    engine = create_async_engine(REAL_DB_URL)
+    engine = create_async_engine(DATABASE_URL)
     async with engine.begin() as conn:
-        print(f"Migrating emergent_db: {REAL_DB_URL}")
+        print("Migrating database from env DATABASE_URL")
         try:
             res = await conn.execute(text("SELECT enumlabel FROM pg_enum JOIN pg_type ON pg_enum.enumtypid = pg_type.oid WHERE typname = 'loanstatus'"))
             labels = [row[0] for row in res]

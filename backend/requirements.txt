@@ -5,6 +5,7 @@ sqlalchemy
 greenlet
 asyncpg
 python-dotenv
+alembic
 pydantic
 email-validator
 pyjwt

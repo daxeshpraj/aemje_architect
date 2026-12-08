@@ -1,8 +1,13 @@
 @echo off
 :: Aemje Architect DB Backup Script
 :: Please configure these variables for your environment
+:: Set PGPASSWORD in the environment before running this script.
 
-set PGPASSWORD=YourDatabasePassword
+if not defined PGPASSWORD (
+    echo ERROR: Set PGPASSWORD in the environment before running this script.
+    exit /b 1
+)
+
 set BACKUP_DIR=\\192.168.1.50\NAS_Share\DB_Backups
 set DB_NAME=aemje_architect_db
 set DB_USER=postgres

@@ -82,11 +82,12 @@ cd aemje_architect
 5. **Configure environment variables**:
    Create a file named `.env` in the `backend/` folder and copy/adjust the following settings:
    ```env
-   DATABASE_URL="postgresql+asyncpg://postgres:YOUR_POSTGRES_PASSWORD@localhost:5432/aemje_architect_db"
+   DATABASE_URL="postgresql+asyncpg://postgres:<your-password>@localhost:5432/aemje_architect_db"
    DB_NAME="aemje_architect_db"
    CORS_ORIGINS="http://localhost:3000"
+   JWT_SECRET_KEY="<your-jwt-secret>"
    ```
-   *(Be sure to replace `YOUR_POSTGRES_PASSWORD` with your actual local PostgreSQL password. Note: if your password contains special characters like `#`, `@`, or `$`, make sure they are URL-encoded. E.g., `$` is encoded as `%24`)*
+   *(Be sure to replace `<your-password>` with your actual local PostgreSQL password and set a strong `JWT_SECRET_KEY`. Note: if your password contains special characters like `#`, `@`, or `$`, make sure they are URL-encoded. E.g., `$` is encoded as `%24`)*
 
 6. **Migrate uploaded attachments (Optional)**:
    Copy the `backend/uploads` directory from the server to your local machine's `backend/uploads` folder if you want to keep previously uploaded receipt files and images.

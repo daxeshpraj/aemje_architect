@@ -13,7 +13,10 @@ $NasPath = "\\192.168.0.250\serverbackup\AemjeProjectBackup"
 # --- 2. Database Configuration ---
 $DbName = "aemje_architect_db"
 $DbUser = "postgres"
-$env:PGPASSWORD = 'Daxesh$9173'
+if (-not $env:PGPASSWORD) {
+    Write-Host "ERROR: Set PGPASSWORD in the environment before running this script." -ForegroundColor Red
+    exit 1
+}
 $PgDumpPath = "C:\Program Files\PostgreSQL\18\bin\pg_dump.exe"
 
 # --- 3. File Configuration ---

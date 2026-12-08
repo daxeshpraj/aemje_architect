@@ -1,3 +1,5 @@
+import os
+from dotenv import load_dotenv
 
 import asyncio
 import sys
@@ -5,7 +7,10 @@ from pathlib import Path
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-DATABASE_URL = 'postgresql+asyncpg://postgres:Daxesh%249173@localhost:5432/aemje_architect_db'
+load_dotenv(Path(__file__).resolve().parent / ".env")
+DATABASE_URL = os.environ.get("DATABASE_URL")
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL is required. Set it in backend/.env")
 engine = create_async_engine(DATABASE_URL)
 
 async def migrate():

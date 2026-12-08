@@ -35,10 +35,9 @@ def naive_dt(**kwargs):
     return Field(sa_type=DateTime(timezone=False), **kwargs)
 
 # Database connection
-DATABASE_URL = os.environ.get(
-    'DATABASE_URL', 
-    'postgresql+asyncpg://postgres:Daxesh%249173@localhost:5432/aemje_architect_db'
-)
+DATABASE_URL = os.environ.get('DATABASE_URL')
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL is required. Set it in backend/.env")
 engine = create_async_engine(DATABASE_URL, echo=False)
 async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
@@ -276,8 +275,6 @@ app = FastAPI(lifespan=lifespan)
 API_PREFIX = os.environ.get("API_PREFIX", "/api")
 api_router = APIRouter()
 
-import traceback
-
 from fastapi.exceptions import RequestValidationError
 
 @app.exception_handler(RequestValidationError)
@@ -289,9 +286,10 @@ async def validation_exception_handler(request, exc):
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request, exc):
+    logging.exception("Unhandled server error")
     return JSONResponse(
         status_code=500,
-        content={"detail": str(exc), "traceback": traceback.format_exc()},
+        content={"detail": "Internal server error"},
     )
 
 # CORS Middleware
@@ -307,7 +305,9 @@ app.add_middleware(
 )
 
 # Auth Configuration
-SECRET_KEY = os.environ.get("JWT_SECRET_KEY", "aemje-architect-secure-secret-key-2026")
+SECRET_KEY = os.environ.get("JWT_SECRET_KEY")
+if not SECRET_KEY:
+    raise RuntimeError("JWT_SECRET_KEY is required. Set it in backend/.env")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7 # 7 days
 
@@ -2718,70 +2718,6 @@ async def import_from_excel(
         "message": f"Successfully imported {records_imported} records.",
         "errors": errors
     }
-
-
-# Procurement / Loose Purchase Routes
-@api_router.get("/purchases")
-async def get_purchases(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(LoosePurchase).order_by(LoosePurchase.created_at.desc())
-    if project_id:
-        statement = statement.where(LoosePurchase.project_id == project_id)
-    result = await session.execute(statement)
-    return result.scalars().all()
-
-@api_router.post("/purchases")
-async def create_purchase(purchase: LoosePurchase, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    # Automatically fetch logged in user name
-    purchase.added_by = current_user.username
-    session.add(purchase)
-    await session.commit()
-    await session.refresh(purchase)
-    return purchase
-
-@api_router.put("/purchases/{purchase_id}")
-async def update_purchase(purchase_id: str, purchase_update: LoosePurchase, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(LoosePurchase).where(LoosePurchase.id == purchase_id)
-    result = await session.execute(statement)
-    db_purchase = result.scalar_one_or_none()
-    if not db_purchase:
-        raise HTTPException(status_code=404, detail="Purchase not found")
-    
-    for key, value in purchase_update.model_dump(exclude={"id", "created_at"}).items():
-        setattr(db_purchase, key, value)
-    
-    await session.commit()
-    await session.refresh(db_purchase)
-    return db_purchase
-
-@api_router.delete("/purchases/{purchase_id}")
-async def delete_purchase(purchase_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(LoosePurchase).where(LoosePurchase.id == purchase_id)
-    result = await session.execute(statement)
-    purchase = result.scalar_one_or_none()
-    if not purchase:
-        raise HTTPException(status_code=404, detail="Purchase not found")
-    await session.delete(purchase)
-    await session.commit()
-    return {"message": "Purchase deleted"}
-
-@api_router.post("/upload")
-async def upload_file(file: UploadFile = File(...), current_user: User = Depends(get_current_user)):
-    import shutil
-    import uuid
-    from pathlib import Path
-    
-    # Ensure upload directory exists
-    UPLOAD_DIR = Path(__file__).parent / "uploads"
-    UPLOAD_DIR.mkdir(exist_ok=True)
-    
-    file_extension = file.filename.split(".")[-1]
-    new_filename = f"{uuid.uuid4()}.{file_extension}"
-    file_path = UPLOAD_DIR / new_filename
-    
-    with file_path.open("wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
-        
-    return {"url": f"/uploads/{new_filename}", "filename": new_filename}
 
 
 # Analytics: Dashboard Summary
