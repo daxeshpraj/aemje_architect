@@ -61,7 +61,6 @@ class OfficeLocationCreate(BaseModel):
     address: Optional[str] = None
     latitude: float = Field(ge=-90, le=90)
     longitude: float = Field(ge=-180, le=180)
-    # Optional per-location override; not persisted until a future schema migration.
     geofence_m: Optional[int] = Field(default=None, ge=0)
     is_active: bool = True
 
@@ -134,5 +133,42 @@ class LeaveTypeOut(BaseModel):
     is_paid: bool
     counts_against_quota: bool
     is_active: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class CheckInRequest(BaseModel):
+    office_location_id: str
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    selfie_url: Optional[str] = None
+
+
+class CheckOutRequest(BaseModel):
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    selfie_url: Optional[str] = None
+
+
+class AttendanceDayOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
+
+    id: str
+    staff_id: str
+    date: DateOnly = Field(validation_alias="work_date")
+    status: str
+    punctuality: Optional[str] = None
+    check_in_at: Optional[datetime] = None
+    check_out_at: Optional[datetime] = None
+    check_in_lat: Optional[float] = None
+    check_in_lng: Optional[float] = None
+    check_out_lat: Optional[float] = None
+    check_out_lng: Optional[float] = None
+    check_in_selfie: Optional[str] = None
+    check_out_selfie: Optional[str] = None
+    worked_hours: Optional[float] = None
+    worked_minutes: Optional[float] = None
+    office_location_id: Optional[str] = None
+    notes: Optional[str] = None
     created_at: datetime
     updated_at: datetime

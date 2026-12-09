@@ -26,7 +26,7 @@ const UserModal = ({ user, onClose, onUpdate }) => {
       setFormData({
         full_name: user.full_name || "",
         username: user.username || "",
-        password: "********", // Placeholder
+        password: "", // Keep empty on edit — never prefill (browser autofill risk)
         role: user.role || "USER",
         linked_staff_id: user.linked_staff_id || "",
         profile_image: user.profile_image || "",
@@ -66,14 +66,22 @@ const UserModal = ({ user, onClose, onUpdate }) => {
     e.preventDefault();
     try {
       const dataToSave = { ...formData };
-      if (dataToSave.role !== "STAFF") {
+      if (!dataToSave.linked_staff_id) {
         dataToSave.linked_staff_id = null;
       }
 
+      // Only send password when the user typed a new one (avoid autofill / empty updates).
+      const typedPassword = (dataToSave.password || "").trim();
       if (user) {
+        if (!typedPassword) {
+          delete dataToSave.password;
+        } else {
+          dataToSave.password = typedPassword;
+        }
         await axios.put(`${API}/users/${user.id}`, dataToSave);
         toast.success("User updated successfully");
       } else {
+        dataToSave.password = typedPassword;
         await axios.post(`${API}/users`, dataToSave);
         toast.success("User created successfully");
       }
@@ -155,23 +163,20 @@ const UserModal = ({ user, onClose, onUpdate }) => {
               </div>
             </div>
 
-            {formData.role === "STAFF" && (
-              <div className="animate-in slide-in-from-top-2 duration-300">
-                <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1.5 text-blue-600 dark:text-blue-400">Link to Staff Profile</label>
-                <select
-                  required
-                  className="w-full px-4 py-2.5 bg-blue-50/50 dark:bg-blue-900/10 border border-blue-200 dark:border-blue-800 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none transition-all dark:text-white"
-                  value={formData.linked_staff_id}
-                  onChange={(e) => setFormData({ ...formData, linked_staff_id: e.target.value })}
-                >
-                  <option value="">-- Select Staff Member --</option>
-                  {staffList.map(s => (
-                    <option key={s.id} value={s.id}>{s.name} ({s.staff_type})</option>
-                  ))}
-                </select>
-                <p className="text-[10px] text-blue-500 mt-1">Linking allows automatic name fetching in modules.</p>
-              </div>
-            )}
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1.5 text-blue-600 dark:text-blue-400">Link to Staff Profile</label>
+              <select
+                className="w-full px-4 py-2.5 bg-blue-50/50 dark:bg-blue-900/10 border border-blue-200 dark:border-blue-800 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none transition-all dark:text-white"
+                value={formData.linked_staff_id}
+                onChange={(e) => setFormData({ ...formData, linked_staff_id: e.target.value })}
+              >
+                <option value="">-- Select Staff Member --</option>
+                {staffList.map(s => (
+                  <option key={s.id} value={s.id}>{s.name} ({s.staff_type})</option>
+                ))}
+              </select>
+              <p className="text-[10px] text-blue-500 mt-1">Optional for any role — links attendance and name lookup to a staff profile.</p>
+            </div>
 
             <div>
               <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1.5">
@@ -180,6 +185,8 @@ const UserModal = ({ user, onClose, onUpdate }) => {
               <div className="relative">
                 <input
                   type={showPassword ? "text" : "password"}
+                  name="new-password"
+                  autoComplete="new-password"
                   required={!user}
                   className="w-full px-4 py-2.5 bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-700 rounded-lg focus:ring-2 focus:ring-slate-700 focus:border-transparent outline-none transition-all dark:text-white"
                   value={formData.password}

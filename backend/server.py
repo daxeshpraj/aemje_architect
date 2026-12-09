@@ -905,8 +905,10 @@ class LoginInput(PydanticBaseModel):
 class UserCreate(PydanticBaseModel):
     username: str
     full_name: str
-    password: str
+    password: Optional[str] = None
     role: Role = Role.USER
+    linked_staff_id: Optional[str] = None
+    profile_image: Optional[str] = None
 
 # Helper to include partner shares in project response
 # Helper to normalize datetimes for database
@@ -3060,12 +3062,17 @@ async def create_user(input: UserCreate, session: AsyncSession = Depends(get_ses
     existing = await session.execute(stmt)
     if existing.scalar_one_or_none():
         raise HTTPException(status_code=400, detail="Username already exists")
-        
+
+    if not input.password or not input.password.strip():
+        raise HTTPException(status_code=400, detail="Password is required")
+
     user_obj = User(
         username=input.username,
         full_name=input.full_name,
         hashed_password=get_password_hash(input.password),
-        role=input.role
+        role=input.role,
+        linked_staff_id=input.linked_staff_id or None,
+        profile_image=input.profile_image or None,
     )
     session.add(user_obj)
     await session.commit()
@@ -3083,10 +3090,15 @@ async def update_user(user_id: str, input: UserCreate, session: AsyncSession = D
     user.username = input.username
     user.full_name = input.full_name
     user.role = input.role
-    
-    # Only update password if provided and not dummy/empty
-    if input.password and input.password != "********":
-        user.hashed_password = get_password_hash(input.password)
+    user.linked_staff_id = input.linked_staff_id or None
+    if input.profile_image is not None:
+        user.profile_image = input.profile_image or None
+
+    # Only change password when a non-empty new value is explicitly sent.
+    # Ignore browser autofill placeholders like "********".
+    new_password = (input.password or "").strip()
+    if new_password and new_password != "********":
+        user.hashed_password = get_password_hash(new_password)
         
     await session.commit()
     await session.refresh(user)
