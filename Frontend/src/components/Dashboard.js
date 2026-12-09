@@ -125,7 +125,9 @@ const Dashboard = ({ refreshTrigger, onNavigate }) => {
         </div>
       </div>
 
+      {(analytics.total_revenue != null || analytics.total_vendor_payments != null || analytics.total_general_expenses != null || analytics.total_profit != null) && (
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+        {analytics.total_revenue != null && (
         <div
           onClick={() => onNavigate('customer-payments')}
           className="bg-white dark:bg-gray-900 rounded-lg shadow-sm p-6 border border-gray-200 dark:border-gray-800 cursor-pointer hover:shadow-md hover:border-green-500/30 transition-all duration-200 group"
@@ -143,7 +145,9 @@ const Dashboard = ({ refreshTrigger, onNavigate }) => {
             </div>
           </div>
         </div>
+        )}
 
+        {analytics.total_vendor_payments != null && (
         <div
           onClick={() => onNavigate('vendor-payments')}
           className="bg-white dark:bg-gray-900 rounded-lg shadow-sm p-6 border border-gray-200 dark:border-gray-800 cursor-pointer hover:shadow-md hover:border-orange-500/30 transition-all duration-200 group"
@@ -161,7 +165,9 @@ const Dashboard = ({ refreshTrigger, onNavigate }) => {
             </div>
           </div>
         </div>
+        )}
 
+        {analytics.total_general_expenses != null && (
         <div
           onClick={() => onNavigate('general-expenses')}
           className="bg-white dark:bg-gray-900 rounded-lg shadow-sm p-6 border border-gray-200 dark:border-gray-800 cursor-pointer hover:shadow-md hover:border-red-500/30 transition-all duration-200 group"
@@ -179,7 +185,9 @@ const Dashboard = ({ refreshTrigger, onNavigate }) => {
             </div>
           </div>
         </div>
+        )}
 
+        {analytics.total_profit != null && (
         <div
           onClick={() => onNavigate('reports')}
           className="bg-white dark:bg-gray-900 rounded-lg shadow-sm p-6 border border-gray-200 dark:border-gray-800 cursor-pointer hover:shadow-md hover:border-slate-700/30 transition-all duration-200 group"
@@ -197,7 +205,9 @@ const Dashboard = ({ refreshTrigger, onNavigate }) => {
             </div>
           </div>
         </div>
+        )}
       </div>
+      )}
 
       {/* Inquiries Row */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
@@ -255,7 +265,7 @@ const Dashboard = ({ refreshTrigger, onNavigate }) => {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+      <div className={`grid grid-cols-1 ${analytics.total_revenue != null ? 'md:grid-cols-2' : ''} gap-6`}>
         <div
           onClick={() => onNavigate('projects')}
           className="bg-white dark:bg-gray-900 rounded-lg shadow-sm p-6 border border-gray-200 dark:border-gray-800 cursor-pointer hover:shadow-md hover:border-slate-700/30 transition-all duration-200 group"
@@ -277,6 +287,7 @@ const Dashboard = ({ refreshTrigger, onNavigate }) => {
           </div>
         </div>
 
+        {analytics.total_revenue != null && analytics.total_profit != null && analytics.total_vendor_payments != null && analytics.total_general_expenses != null && (
         <div className="bg-white dark:bg-gray-900 rounded-lg shadow-sm p-6 border border-gray-200 dark:border-gray-800">
           <h2 className="text-lg font-semibold text-gray-900 dark:text-white mb-4">Financial Summary</h2>
           <div className="space-y-4">
@@ -300,6 +311,7 @@ const Dashboard = ({ refreshTrigger, onNavigate }) => {
             </div>
           </div>
         </div>
+        )}
       </div>
 
       <div className="bg-slate-50 dark:bg-slate-900/20 border border-slate-200 dark:border-slate-800 rounded-lg p-6">

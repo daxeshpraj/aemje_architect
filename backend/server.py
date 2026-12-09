@@ -283,8 +283,14 @@ async def validation_exception_handler(request, exc):
         content={"detail": "Validation Error", "errors": exc.errors(), "body": exc.body},
     )
 
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request, exc: HTTPException):
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers=getattr(exc, "headers", None))
+
 @app.exception_handler(Exception)
 async def global_exception_handler(request, exc):
+    if isinstance(exc, HTTPException):
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
     logging.exception("Unhandled server error")
     return JSONResponse(
         status_code=500,
@@ -790,6 +796,85 @@ async def get_admin_user(current_user: User = Depends(get_current_user)):
     return current_user
 
 
+# Module ids match RoleManagement.js / App.js PageWrapper gates (not legacy DB ids
+# like finance-menu, sales-menu, projects-menu, quotations, loose-expenses, employees).
+# Guards use route decorator dependencies=[Depends(...)] so 403 runs before body validation.
+# dashboard          -> financial fields on GET /analytics/dashboard (endpoint: any logged-in)
+# projects           -> /projects* CUD+ledger/additional-work/discounts/purchases; billing page also projects
+# inquiries          -> /inquiries*
+# customer-payments  -> /customer-payments* CUD, /customers* CUD
+# vendors            -> /vendors* CUD, /vendor-contracts* CUD
+# vendor-payments    -> /vendor-payments* CUD
+# vendors-menu       -> /loose-expenses* (Agency group id; also RoleManagement module)
+# staff-menu         -> staff employee pages; shares /staff*+/staff-transactions* with partner-menu
+# partner-menu       -> partner pages + /partner-shares*; shares staff APIs with staff-menu
+# personal-loans     -> /personal-loans*, /loan-repayments*
+# general-expenses   -> /general-expenses*
+# service-expenses   -> /service-expenses*
+# reports            -> on shared read GETs only (not writes)
+# user-management    -> GET /staff lookup only; /users* = get_admin_user
+# Shared GET /projects: projects|vendor-payments|customer-payments|vendors-menu|staff-menu|partner-menu|reports
+# Shared GET /vendors: vendors|vendor-payments|projects|reports
+# Shared GET /customers: customer-payments|inquiries
+# Shared GET /staff: staff-menu|partner-menu|user-management
+# import             -> IMPORT_ENTITY_MODULES in-handler; ADMIN always
+# Explicit any logged-in: /auth/me, GET /permissions, GET /analytics/dashboard, POST /upload, GET /search
+# Admin-only: /users*, masters CUD, /permissions/sync, /admin/*, delete person-master
+# Public: POST /auth/login, POST /auth/setup-admin, GET /ping
+async def _user_has_module(session: AsyncSession, user: User, module_id: str) -> bool:
+    if user.role == Role.ADMIN:
+        return True
+    role_value = user.role.value if isinstance(user.role, Role) else str(user.role)
+    # PermissionMapping may contain duplicate rows from legacy syncs; never use scalar_one*.
+    statement = (
+        select(PermissionMapping.id)
+        .where(
+            PermissionMapping.role == role_value,
+            PermissionMapping.module_id == module_id,
+            PermissionMapping.is_enabled == True,
+        )
+        .limit(1)
+    )
+    result = await session.execute(statement)
+    return result.scalar_one_or_none() is not None
+
+
+def require_module(module_id: str):
+    async def _require_module(
+        current_user: User = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> User:
+        if await _user_has_module(session, current_user, module_id):
+            return current_user
+        raise HTTPException(status_code=403, detail="Not enough permissions")
+
+    return _require_module
+
+
+def require_any_module(*module_ids: str):
+    async def _require_any_module(
+        current_user: User = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> User:
+        if current_user.role == Role.ADMIN:
+            return current_user
+        for module_id in module_ids:
+            if await _user_has_module(session, current_user, module_id):
+                return current_user
+        raise HTTPException(status_code=403, detail="Not enough permissions")
+
+    return _require_any_module
+
+
+IMPORT_ENTITY_MODULES = {
+    "vendors": ("vendors",),
+    "expenses": ("general-expenses",),
+    "service-expenses": ("service-expenses",),
+    "staff": ("staff-menu", "partner-menu"),
+    "partner-advance": ("staff-menu", "partner-menu"),
+}
+
+
 async def resolve_user_from_token(token: Optional[str], session: AsyncSession) -> User:
     credentials_exception = HTTPException(
         status_code=401,
@@ -964,7 +1049,7 @@ async def get_project_with_shares(project: Project, session: AsyncSession):
     return project_dict
 
 # Project Routes
-@api_router.post("/projects")
+@api_router.post("/projects", dependencies=[Depends(require_module("projects"))])
 async def create_project(input: ProjectCreate, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     project_data = input.model_dump(exclude={"partner_shares", "scopes"})
     
@@ -990,14 +1075,14 @@ async def create_project(input: ProjectCreate, session: AsyncSession = Depends(g
     await session.refresh(project_obj)
     return await get_project_with_shares(project_obj, session)
 
-@api_router.get("/projects")
+@api_router.get("/projects", dependencies=[Depends(require_any_module("projects", "vendor-payments", "customer-payments", "vendors-menu", "staff-menu", "partner-menu", "reports"))])
 async def get_projects(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(Project).order_by(Project.created_at.desc())
     result = await session.execute(statement)
     projects = result.scalars().all()
     return [await get_project_with_shares(p, session) for p in projects]
 
-@api_router.get("/projects/{project_id}")
+@api_router.get("/projects/{project_id}", dependencies=[Depends(require_module("projects"))])
 async def get_project(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(Project).where(Project.id == project_id)
     result = await session.execute(statement)
@@ -1006,7 +1091,7 @@ async def get_project(project_id: str, session: AsyncSession = Depends(get_sessi
         raise HTTPException(status_code=404, detail="Project not found")
     return await get_project_with_shares(project, session)
 
-@api_router.put("/projects/{project_id}")
+@api_router.put("/projects/{project_id}", dependencies=[Depends(require_module("projects"))])
 async def update_project(project_id: str, input: ProjectUpdate, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     project = await session.get(Project, project_id)
     if not project: raise HTTPException(status_code=404, detail="Project not found")
@@ -1035,7 +1120,7 @@ async def update_project(project_id: str, input: ProjectUpdate, session: AsyncSe
     await session.refresh(project)
     return await get_project_with_shares(project, session)
 
-@api_router.post("/projects/bulk-delete")
+@api_router.post("/projects/bulk-delete", dependencies=[Depends(require_module("projects"))])
 async def bulk_delete_projects(input: dict, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     ids = input.get("ids", [])
     if not ids: return {"message": "No IDs"}
@@ -1050,7 +1135,7 @@ async def bulk_delete_projects(input: dict, session: AsyncSession = Depends(get_
     await session.commit()
     return {"message": f"Deleted {len(ids)} projects"}
 
-@api_router.delete("/projects/{project_id}")
+@api_router.delete("/projects/{project_id}", dependencies=[Depends(require_module("projects"))])
 async def delete_project(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(Project).where(Project.id == project_id)
     result = await session.execute(statement)
@@ -1075,7 +1160,7 @@ async def delete_project(project_id: str, session: AsyncSession = Depends(get_se
     return {"message": "Project deleted successfully"}
 
 # Project Additional Work Routes
-@api_router.post("/additional-work")
+@api_router.post("/additional-work", dependencies=[Depends(require_module("projects"))])
 async def create_additional_work(input: ProjectAdditionalWork, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     input.date = normalize_dt(input.date)
     session.add(input)
@@ -1083,7 +1168,7 @@ async def create_additional_work(input: ProjectAdditionalWork, session: AsyncSes
     await session.refresh(input)
     return input
 
-@api_router.get("/additional-work")
+@api_router.get("/additional-work", dependencies=[Depends(require_module("projects"))])
 async def get_additional_works(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(ProjectAdditionalWork).order_by(ProjectAdditionalWork.date.desc())
     if project_id:
@@ -1091,7 +1176,7 @@ async def get_additional_works(project_id: Optional[str] = None, session: AsyncS
     result = await session.execute(statement)
     return result.scalars().all()
 
-@api_router.put("/additional-work/{work_id}")
+@api_router.put("/additional-work/{work_id}", dependencies=[Depends(require_module("projects"))])
 async def update_additional_work(work_id: str, input: ProjectAdditionalWork, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(ProjectAdditionalWork).where(ProjectAdditionalWork.id == work_id)
     result = await session.execute(statement)
@@ -1109,7 +1194,7 @@ async def update_additional_work(work_id: str, input: ProjectAdditionalWork, ses
     await session.refresh(work)
     return work
 
-@api_router.delete("/additional-work/{work_id}")
+@api_router.delete("/additional-work/{work_id}", dependencies=[Depends(require_module("projects"))])
 async def delete_additional_work(work_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(ProjectAdditionalWork).where(ProjectAdditionalWork.id == work_id)
     result = await session.execute(statement)
@@ -1121,7 +1206,7 @@ async def delete_additional_work(work_id: str, session: AsyncSession = Depends(g
     return {"message": "Additional work item deleted successfully"}
 
 # Project Discount Routes
-@api_router.post("/discounts")
+@api_router.post("/discounts", dependencies=[Depends(require_module("projects"))])
 async def create_discount(input: ProjectDiscount, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     input.date = normalize_dt(input.date)
     session.add(input)
@@ -1129,7 +1214,7 @@ async def create_discount(input: ProjectDiscount, session: AsyncSession = Depend
     await session.refresh(input)
     return input
 
-@api_router.get("/discounts")
+@api_router.get("/discounts", dependencies=[Depends(require_module("projects"))])
 async def get_discounts(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(ProjectDiscount).order_by(ProjectDiscount.date.desc())
     if project_id:
@@ -1137,7 +1222,7 @@ async def get_discounts(project_id: Optional[str] = None, session: AsyncSession 
     result = await session.execute(statement)
     return result.scalars().all()
 
-@api_router.put("/discounts/{discount_id}")
+@api_router.put("/discounts/{discount_id}", dependencies=[Depends(require_module("projects"))])
 async def update_discount(discount_id: str, input: ProjectDiscount, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(ProjectDiscount).where(ProjectDiscount.id == discount_id)
     result = await session.execute(statement)
@@ -1155,7 +1240,7 @@ async def update_discount(discount_id: str, input: ProjectDiscount, session: Asy
     await session.refresh(discount)
     return discount
 
-@api_router.delete("/discounts/{discount_id}")
+@api_router.delete("/discounts/{discount_id}", dependencies=[Depends(require_module("projects"))])
 async def delete_discount(discount_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(ProjectDiscount).where(ProjectDiscount.id == discount_id)
     result = await session.execute(statement)
@@ -1167,20 +1252,20 @@ async def delete_discount(discount_id: str, session: AsyncSession = Depends(get_
     return {"message": "Discount item deleted successfully"}
 
 # Vendor Routes
-@api_router.post("/vendors")
+@api_router.post("/vendors", dependencies=[Depends(require_module("vendors"))])
 async def create_vendor(input: Vendor, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     session.add(input)
     await session.commit()
     await session.refresh(input)
     return input
 
-@api_router.get("/vendors")
+@api_router.get("/vendors", dependencies=[Depends(require_any_module("vendors", "vendor-payments", "projects", "reports"))])
 async def get_vendors(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(Vendor)
     result = await session.execute(statement)
     return result.scalars().all()
 
-@api_router.get("/vendors/{vendor_id}")
+@api_router.get("/vendors/{vendor_id}", dependencies=[Depends(require_any_module("vendors", "vendor-payments", "projects", "reports"))])
 async def get_vendor(vendor_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(Vendor).where(Vendor.id == vendor_id)
     result = await session.execute(statement)
@@ -1189,7 +1274,7 @@ async def get_vendor(vendor_id: str, session: AsyncSession = Depends(get_session
         raise HTTPException(status_code=404, detail="Vendor not found")
     return vendor
 
-@api_router.put("/vendors/{vendor_id}")
+@api_router.put("/vendors/{vendor_id}", dependencies=[Depends(require_module("vendors"))])
 async def update_vendor(vendor_id: str, input: Vendor, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(Vendor).where(Vendor.id == vendor_id)
     result = await session.execute(statement)
@@ -1205,7 +1290,7 @@ async def update_vendor(vendor_id: str, input: Vendor, session: AsyncSession = D
     await session.refresh(vendor)
     return vendor
 
-@api_router.post("/vendors/bulk-delete")
+@api_router.post("/vendors/bulk-delete", dependencies=[Depends(require_module("vendors"))])
 async def bulk_delete_vendors(input: dict, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     ids = input.get("ids", [])
     if not ids: return {"message": "No IDs"}
@@ -1213,7 +1298,7 @@ async def bulk_delete_vendors(input: dict, session: AsyncSession = Depends(get_s
     await session.commit()
     return {"message": f"Deleted {len(ids)} vendors"}
 
-@api_router.delete("/vendors/{vendor_id}")
+@api_router.delete("/vendors/{vendor_id}", dependencies=[Depends(require_module("vendors"))])
 async def delete_vendor(vendor_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(Vendor).where(Vendor.id == vendor_id)
     result = await session.execute(statement)
@@ -1225,7 +1310,7 @@ async def delete_vendor(vendor_id: str, session: AsyncSession = Depends(get_sess
     return {"message": "Vendor deleted successfully"}
 
 # Vendor Payments
-@api_router.post("/vendor-payments")
+@api_router.post("/vendor-payments", dependencies=[Depends(require_module("vendor-payments"))])
 async def create_vendor_payment(input: VendorPayment, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     input.payment_date = normalize_dt(input.payment_date)
     session.add(input)
@@ -1233,7 +1318,7 @@ async def create_vendor_payment(input: VendorPayment, session: AsyncSession = De
     await session.refresh(input)
     return input
 
-@api_router.get("/vendor-payments")
+@api_router.get("/vendor-payments", dependencies=[Depends(require_any_module("vendor-payments", "reports"))])
 async def get_vendor_payments(project_id: Optional[str] = None, vendor_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(VendorPayment).order_by(VendorPayment.payment_date.desc())
     if project_id: statement = statement.where(VendorPayment.project_id == project_id)
@@ -1241,7 +1326,7 @@ async def get_vendor_payments(project_id: Optional[str] = None, vendor_id: Optio
     result = await session.execute(statement)
     return result.scalars().all()
 
-@api_router.put("/vendor-payments/{payment_id}")
+@api_router.put("/vendor-payments/{payment_id}", dependencies=[Depends(require_module("vendor-payments"))])
 async def update_vendor_payment(payment_id: str, input: VendorPayment, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(VendorPayment).where(VendorPayment.id == payment_id)
     result = await session.execute(statement)
@@ -1259,7 +1344,7 @@ async def update_vendor_payment(payment_id: str, input: VendorPayment, session: 
     await session.refresh(payment)
     return payment
 
-@api_router.delete("/vendor-payments/{payment_id}")
+@api_router.delete("/vendor-payments/{payment_id}", dependencies=[Depends(require_module("vendor-payments"))])
 async def delete_vendor_payment(payment_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(VendorPayment).where(VendorPayment.id == payment_id)
     result = await session.execute(statement)
@@ -1271,7 +1356,7 @@ async def delete_vendor_payment(payment_id: str, session: AsyncSession = Depends
     return {"message": "Payment deleted successfully"}
 
 # Customer Payments
-@api_router.post("/customer-payments")
+@api_router.post("/customer-payments", dependencies=[Depends(require_module("customer-payments"))])
 async def create_customer_payment(input: CustomerPayment, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     input.payment_date = normalize_dt(input.payment_date)
     session.add(input)
@@ -1279,14 +1364,14 @@ async def create_customer_payment(input: CustomerPayment, session: AsyncSession 
     await session.refresh(input)
     return input
 
-@api_router.get("/customer-payments")
+@api_router.get("/customer-payments", dependencies=[Depends(require_any_module("customer-payments", "projects", "reports"))])
 async def get_customer_payments(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(CustomerPayment).order_by(CustomerPayment.payment_date.desc())
     if project_id: statement = statement.where(CustomerPayment.project_id == project_id)
     result = await session.execute(statement)
     return result.scalars().all()
 
-@api_router.put("/customer-payments/{payment_id}")
+@api_router.put("/customer-payments/{payment_id}", dependencies=[Depends(require_module("customer-payments"))])
 async def update_customer_payment(payment_id: str, input: CustomerPayment, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(CustomerPayment).where(CustomerPayment.id == payment_id)
     result = await session.execute(statement)
@@ -1304,7 +1389,7 @@ async def update_customer_payment(payment_id: str, input: CustomerPayment, sessi
     await session.refresh(payment)
     return payment
 
-@api_router.delete("/customer-payments/{payment_id}")
+@api_router.delete("/customer-payments/{payment_id}", dependencies=[Depends(require_module("customer-payments"))])
 async def delete_customer_payment(payment_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(CustomerPayment).where(CustomerPayment.id == payment_id)
     result = await session.execute(statement)
@@ -1316,7 +1401,7 @@ async def delete_customer_payment(payment_id: str, session: AsyncSession = Depen
     return {"message": "Payment deleted successfully"}
 
 # General Expenses
-@api_router.post("/general-expenses")
+@api_router.post("/general-expenses", dependencies=[Depends(require_module("general-expenses"))])
 async def create_general_expense(input: GeneralExpense, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     input.date = normalize_dt(input.date)
     if not input.added_by:
@@ -1326,13 +1411,13 @@ async def create_general_expense(input: GeneralExpense, session: AsyncSession = 
     await session.refresh(input)
     return input
 
-@api_router.get("/general-expenses")
+@api_router.get("/general-expenses", dependencies=[Depends(require_module("general-expenses"))])
 async def get_general_expenses(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(GeneralExpense).order_by(GeneralExpense.date.desc())
     result = await session.execute(statement)
     return result.scalars().all()
 
-@api_router.put("/general-expenses/{expense_id}")
+@api_router.put("/general-expenses/{expense_id}", dependencies=[Depends(require_module("general-expenses"))])
 async def update_general_expense(expense_id: str, input: GeneralExpense, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(GeneralExpense).where(GeneralExpense.id == expense_id)
     result = await session.execute(statement)
@@ -1350,7 +1435,7 @@ async def update_general_expense(expense_id: str, input: GeneralExpense, session
     await session.refresh(expense)
     return expense
 
-@api_router.delete("/general-expenses/{expense_id}")
+@api_router.delete("/general-expenses/{expense_id}", dependencies=[Depends(require_module("general-expenses"))])
 async def delete_general_expense(expense_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(GeneralExpense).where(GeneralExpense.id == expense_id)
     result = await session.execute(statement)
@@ -1361,7 +1446,7 @@ async def delete_general_expense(expense_id: str, session: AsyncSession = Depend
     await session.commit()
     return {"message": "Expense deleted successfully"}
 
-@api_router.post("/general-expenses/bulk-delete")
+@api_router.post("/general-expenses/bulk-delete", dependencies=[Depends(require_module("general-expenses"))])
 async def bulk_delete_general_expenses(expense_ids: List[str], session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     from sqlalchemy import delete
     statement = delete(GeneralExpense).where(GeneralExpense.id.in_(expense_ids))
@@ -1370,7 +1455,7 @@ async def bulk_delete_general_expenses(expense_ids: List[str], session: AsyncSes
     return {"message": f"Successfully deleted {len(expense_ids)} expenses"}
 
 # Procurement Feed (Loose Purchases)
-@api_router.post("/purchases")
+@api_router.post("/purchases", dependencies=[Depends(require_module("projects"))])
 async def create_purchase(input: LoosePurchase, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     input.date = normalize_dt(input.date)
     if not input.added_by:
@@ -1380,7 +1465,7 @@ async def create_purchase(input: LoosePurchase, session: AsyncSession = Depends(
     await session.refresh(input)
     return input
 
-@api_router.get("/purchases")
+@api_router.get("/purchases", dependencies=[Depends(require_module("projects"))])
 async def get_purchases(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(LoosePurchase).order_by(LoosePurchase.date.desc())
     if project_id:
@@ -1388,7 +1473,7 @@ async def get_purchases(project_id: Optional[str] = None, session: AsyncSession 
     result = await session.execute(statement)
     return result.scalars().all()
 
-@api_router.put("/purchases/{purchase_id}")
+@api_router.put("/purchases/{purchase_id}", dependencies=[Depends(require_module("projects"))])
 async def update_purchase(purchase_id: str, input: LoosePurchase, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(LoosePurchase).where(LoosePurchase.id == purchase_id)
     result = await session.execute(statement)
@@ -1406,7 +1491,7 @@ async def update_purchase(purchase_id: str, input: LoosePurchase, session: Async
     await session.refresh(purchase)
     return purchase
 
-@api_router.delete("/purchases/{purchase_id}")
+@api_router.delete("/purchases/{purchase_id}", dependencies=[Depends(require_module("projects"))])
 async def delete_purchase(purchase_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(LoosePurchase).where(LoosePurchase.id == purchase_id)
     result = await session.execute(statement)
@@ -1488,7 +1573,7 @@ async def get_uploaded_file(
     return FileResponse(safe_path, media_type=media_type, filename=safe_path.name)
 
 # Loose Expenses (Misc Project Expenses)
-@api_router.post("/loose-expenses")
+@api_router.post("/loose-expenses", dependencies=[Depends(require_module("vendors-menu"))])
 async def create_loose_expense(input: LooseExpense, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     input.date = normalize_dt(input.date)
     if not input.added_by:
@@ -1498,7 +1583,7 @@ async def create_loose_expense(input: LooseExpense, session: AsyncSession = Depe
     await session.refresh(input)
     return input
 
-@api_router.get("/loose-expenses")
+@api_router.get("/loose-expenses", dependencies=[Depends(require_module("vendors-menu"))])
 async def get_loose_expenses(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(LooseExpense).order_by(LooseExpense.date.desc())
     if project_id:
@@ -1506,7 +1591,7 @@ async def get_loose_expenses(project_id: Optional[str] = None, session: AsyncSes
     result = await session.execute(statement)
     return result.scalars().all()
 
-@api_router.put("/loose-expenses/{expense_id}")
+@api_router.put("/loose-expenses/{expense_id}", dependencies=[Depends(require_module("vendors-menu"))])
 async def update_loose_expense(expense_id: str, input: LooseExpense, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(LooseExpense).where(LooseExpense.id == expense_id)
     result = await session.execute(statement)
@@ -1524,7 +1609,7 @@ async def update_loose_expense(expense_id: str, input: LooseExpense, session: As
     await session.refresh(expense)
     return expense
 
-@api_router.delete("/loose-expenses/{expense_id}")
+@api_router.delete("/loose-expenses/{expense_id}", dependencies=[Depends(require_module("vendors-menu"))])
 async def delete_loose_expense(expense_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(LooseExpense).where(LooseExpense.id == expense_id)
     result = await session.execute(statement)
@@ -1536,7 +1621,7 @@ async def delete_loose_expense(expense_id: str, session: AsyncSession = Depends(
     return {"message": "Expense deleted successfully"}
 
 # Service Expenses
-@api_router.post("/service-expenses")
+@api_router.post("/service-expenses", dependencies=[Depends(require_module("service-expenses"))])
 async def create_service_expense(input: ServiceExpense, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     input.date = normalize_dt(input.date)
     if not input.added_by:
@@ -1546,13 +1631,13 @@ async def create_service_expense(input: ServiceExpense, session: AsyncSession = 
     await session.refresh(input)
     return input
 
-@api_router.get("/service-expenses")
+@api_router.get("/service-expenses", dependencies=[Depends(require_module("service-expenses"))])
 async def get_service_expenses(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(ServiceExpense).order_by(ServiceExpense.date.desc())
     result = await session.execute(statement)
     return result.scalars().all()
 
-@api_router.put("/service-expenses/{expense_id}")
+@api_router.put("/service-expenses/{expense_id}", dependencies=[Depends(require_module("service-expenses"))])
 async def update_service_expense(expense_id: str, input: ServiceExpense, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(ServiceExpense).where(ServiceExpense.id == expense_id)
     result = await session.execute(statement)
@@ -1570,7 +1655,7 @@ async def update_service_expense(expense_id: str, input: ServiceExpense, session
     await session.refresh(expense)
     return expense
 
-@api_router.delete("/service-expenses/{expense_id}")
+@api_router.delete("/service-expenses/{expense_id}", dependencies=[Depends(require_module("service-expenses"))])
 async def delete_service_expense(expense_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(ServiceExpense).where(ServiceExpense.id == expense_id)
     result = await session.execute(statement)
@@ -1582,7 +1667,7 @@ async def delete_service_expense(expense_id: str, session: AsyncSession = Depend
     return {"message": "Expense deleted successfully"}
 
 # Staff Routes
-@api_router.post("/staff")
+@api_router.post("/staff", dependencies=[Depends(require_any_module("staff-menu", "partner-menu"))])
 async def create_staff(input: Staff, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     input.join_date = normalize_dt(input.join_date)
     session.add(input)
@@ -1590,13 +1675,25 @@ async def create_staff(input: Staff, session: AsyncSession = Depends(get_session
     await session.refresh(input)
     return input
 
-@api_router.get("/staff")
+@api_router.get("/staff", dependencies=[Depends(require_any_module("staff-menu", "partner-menu", "user-management"))])
 async def get_staff_list(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(Staff)
     result = await session.execute(statement)
-    return result.scalars().all()
+    rows = result.scalars().all()
+    can_see_salary = (
+        await _user_has_module(session, current_user, "staff-menu")
+        or await _user_has_module(session, current_user, "partner-menu")
+    )
+    if can_see_salary:
+        return rows
+    payload = []
+    for staff in rows:
+        data = staff.model_dump()
+        data.pop("monthly_salary", None)
+        payload.append(data)
+    return payload
 
-@api_router.get("/staff/{staff_id}")
+@api_router.get("/staff/{staff_id}", dependencies=[Depends(require_any_module("staff-menu", "partner-menu"))])
 async def get_staff(staff_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(Staff).where(Staff.id == staff_id)
     result = await session.execute(statement)
@@ -1604,7 +1701,7 @@ async def get_staff(staff_id: str, session: AsyncSession = Depends(get_session),
     if not staff: raise HTTPException(status_code=404, detail="Staff not found")
     return staff
 
-@api_router.put("/staff/{staff_id}")
+@api_router.put("/staff/{staff_id}", dependencies=[Depends(require_any_module("staff-menu", "partner-menu"))])
 async def update_staff(staff_id: str, input: Staff, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(Staff).where(Staff.id == staff_id)
     result = await session.execute(statement)
@@ -1622,7 +1719,7 @@ async def update_staff(staff_id: str, input: Staff, session: AsyncSession = Depe
     await session.refresh(staff)
     return staff
 
-@api_router.post("/staff/bulk-delete")
+@api_router.post("/staff/bulk-delete", dependencies=[Depends(require_any_module("staff-menu", "partner-menu"))])
 async def bulk_delete_staff(input: dict, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     ids = input.get("ids", [])
     if not ids: return {"message": "No IDs"}
@@ -1631,7 +1728,7 @@ async def bulk_delete_staff(input: dict, session: AsyncSession = Depends(get_ses
     await session.commit()
     return {"message": f"Deleted {len(ids)} staff"}
 
-@api_router.delete("/staff/{staff_id}")
+@api_router.delete("/staff/{staff_id}", dependencies=[Depends(require_any_module("staff-menu", "partner-menu"))])
 async def delete_staff(staff_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(Staff).where(Staff.id == staff_id)
     result = await session.execute(statement)
@@ -1652,7 +1749,7 @@ async def delete_staff(staff_id: str, session: AsyncSession = Depends(get_sessio
     return {"message": "Staff deleted successfully"}
 
 # Staff Transactions
-@api_router.post("/staff-transactions")
+@api_router.post("/staff-transactions", dependencies=[Depends(require_any_module("staff-menu", "partner-menu"))])
 async def create_staff_transaction(input: StaffTransaction, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     input.transaction_date = normalize_dt(input.transaction_date)
     session.add(input)
@@ -1660,7 +1757,7 @@ async def create_staff_transaction(input: StaffTransaction, session: AsyncSessio
     await session.refresh(input)
     return input
 
-@api_router.get("/staff-transactions")
+@api_router.get("/staff-transactions", dependencies=[Depends(require_any_module("staff-menu", "partner-menu"))])
 async def get_staff_transactions(staff_id: Optional[str] = None, project_id: Optional[str] = None, ledger_type: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(StaffTransaction).order_by(StaffTransaction.transaction_date.desc())
     if staff_id: statement = statement.where(StaffTransaction.staff_id == staff_id)
@@ -1669,7 +1766,7 @@ async def get_staff_transactions(staff_id: Optional[str] = None, project_id: Opt
     result = await session.execute(statement)
     return result.scalars().all()
 
-@api_router.put("/staff-transactions/{tx_id}")
+@api_router.put("/staff-transactions/{tx_id}", dependencies=[Depends(require_any_module("staff-menu", "partner-menu"))])
 async def update_staff_transaction(tx_id: str, input: StaffTransaction, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(StaffTransaction).where(StaffTransaction.id == tx_id)
     result = await session.execute(statement)
@@ -1687,7 +1784,7 @@ async def update_staff_transaction(tx_id: str, input: StaffTransaction, session:
     await session.refresh(tx)
     return tx
 
-@api_router.delete("/staff-transactions/{tx_id}")
+@api_router.delete("/staff-transactions/{tx_id}", dependencies=[Depends(require_any_module("staff-menu", "partner-menu"))])
 async def delete_staff_transaction(tx_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(StaffTransaction).where(StaffTransaction.id == tx_id)
     result = await session.execute(statement)
@@ -1698,7 +1795,7 @@ async def delete_staff_transaction(tx_id: str, session: AsyncSession = Depends(g
     await session.commit()
     return {"message": "Transaction deleted successfully"}
 
-@api_router.post("/staff-transactions/bulk-delete")
+@api_router.post("/staff-transactions/bulk-delete", dependencies=[Depends(require_any_module("staff-menu", "partner-menu"))])
 async def bulk_delete_staff_transactions(tx_ids: List[str], session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     from sqlalchemy import delete
     statement = delete(StaffTransaction).where(StaffTransaction.id.in_(tx_ids))
@@ -1706,7 +1803,7 @@ async def bulk_delete_staff_transactions(tx_ids: List[str], session: AsyncSessio
     await session.commit()
     return {"message": f"Successfully deleted {len(tx_ids)} transactions"}
 
-@api_router.get("/staff/{staff_id}/ledger")
+@api_router.get("/staff/{staff_id}/ledger", dependencies=[Depends(require_any_module("staff-menu", "partner-menu"))])
 async def get_staff_ledger(staff_id: str, ledger_type: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     # Get transactions for this staff (Focus on Advance/Expense/Settlement)
     stmt = select(StaffTransaction).where(StaffTransaction.staff_id == staff_id)
@@ -1767,7 +1864,7 @@ async def get_staff_ledger(staff_id: str, ledger_type: Optional[str] = None, ses
         "total_profit_share": total_profit_share
     }
 
-@api_router.get("/ledger/{ledger_type}")
+@api_router.get("/ledger/{ledger_type}", dependencies=[Depends(require_any_module("staff-menu", "partner-menu"))])
 async def get_global_ledger(ledger_type: str, person_name: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     # Get only independent transactions for this ledger type
     stmt = select(StaffTransaction).where(
@@ -1814,7 +1911,7 @@ async def get_global_ledger(ledger_type: str, person_name: Optional[str] = None,
         "current_balance": balance
     }
 
-@api_router.get("/ledger-persons/{ledger_type}")
+@api_router.get("/ledger-persons/{ledger_type}", dependencies=[Depends(require_any_module("staff-menu", "partner-menu"))])
 async def get_ledger_persons(ledger_type: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     # 1. Get all names from PersonMaster for this ledger
     stmt = select(PersonMaster).where(PersonMaster.ledger_type == ledger_type)
@@ -1858,7 +1955,7 @@ async def get_ledger_persons(ledger_type: str, session: AsyncSession = Depends(g
         
     return sorted(person_list, key=lambda x: x['name'])
 
-@api_router.get("/person-master")
+@api_router.get("/person-master", dependencies=[Depends(require_any_module("staff-menu", "partner-menu"))])
 async def get_person_master(ledger_type: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     stmt = select(PersonMaster)
     if ledger_type:
@@ -1866,7 +1963,7 @@ async def get_person_master(ledger_type: Optional[str] = None, session: AsyncSes
     result = await session.execute(stmt)
     return result.scalars().all()
 
-@api_router.post("/person-master")
+@api_router.post("/person-master", dependencies=[Depends(require_any_module("staff-menu", "partner-menu"))])
 async def create_person_master(input: PersonMaster, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     session.add(input)
     await session.commit()
@@ -1882,7 +1979,7 @@ async def delete_person_master(p_id: str, session: AsyncSession = Depends(get_se
     return {"message": "Person deleted"}
 
 # Personal Loans
-@api_router.post("/personal-loans")
+@api_router.post("/personal-loans", dependencies=[Depends(require_module("personal-loans"))])
 async def create_loan(input: PersonalLoan, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     input.given_date = normalize_dt(input.given_date)
     input.expected_return_date = normalize_dt(input.expected_return_date)
@@ -1891,7 +1988,7 @@ async def create_loan(input: PersonalLoan, session: AsyncSession = Depends(get_s
     await session.refresh(input)
     return input
 
-@api_router.get("/personal-loans")
+@api_router.get("/personal-loans", dependencies=[Depends(require_module("personal-loans"))])
 async def get_loans(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(PersonalLoan).order_by(PersonalLoan.given_date.desc())
     result = await session.execute(statement)
@@ -1916,7 +2013,7 @@ async def get_loans(session: AsyncSession = Depends(get_session), current_user: 
         
     return jsonable_encoder(enriched_loans)
 
-@api_router.put("/personal-loans/{loan_id}")
+@api_router.put("/personal-loans/{loan_id}", dependencies=[Depends(require_module("personal-loans"))])
 async def update_loan(loan_id: str, input: PersonalLoan, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(PersonalLoan).where(PersonalLoan.id == loan_id)
     result = await session.execute(statement)
@@ -1934,7 +2031,7 @@ async def update_loan(loan_id: str, input: PersonalLoan, session: AsyncSession =
     await session.refresh(loan)
     return loan
 
-@api_router.post("/personal-loans/bulk-delete")
+@api_router.post("/personal-loans/bulk-delete", dependencies=[Depends(require_module("personal-loans"))])
 async def bulk_delete_loans(input: dict, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     ids = input.get("ids", [])
     if not ids:
@@ -1949,7 +2046,7 @@ async def bulk_delete_loans(input: dict, session: AsyncSession = Depends(get_ses
     await session.commit()
     return {"message": f"Successfully deleted {len(ids)} records"}
 
-@api_router.delete("/personal-loans/{loan_id}")
+@api_router.delete("/personal-loans/{loan_id}", dependencies=[Depends(require_module("personal-loans"))])
 async def delete_loan(loan_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(PersonalLoan).where(PersonalLoan.id == loan_id)
     result = await session.execute(statement)
@@ -1964,7 +2061,7 @@ async def delete_loan(loan_id: str, session: AsyncSession = Depends(get_session)
     await session.commit()
     return {"message": "Loan deleted successfully"}
 
-@api_router.get("/personal-loans/analytics/summary")
+@api_router.get("/personal-loans/analytics/summary", dependencies=[Depends(require_module("personal-loans"))])
 async def get_loan_analytics(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     loans_stmt = select(PersonalLoan)
     loans_res = await session.execute(loans_stmt)
@@ -1990,7 +2087,7 @@ async def get_loan_analytics(session: AsyncSession = Depends(get_session), curre
         "paid_entries": len([l for l in loans if l.status == LoanStatus.PAID])
     })
 
-@api_router.get("/personal-loans/{loan_id}/details")
+@api_router.get("/personal-loans/{loan_id}/details", dependencies=[Depends(require_module("personal-loans"))])
 async def get_loan_details(loan_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(PersonalLoan).where(PersonalLoan.id == loan_id)
     result = await session.execute(statement)
@@ -2015,7 +2112,7 @@ async def get_loan_details(loan_id: str, session: AsyncSession = Depends(get_ses
         "outstanding": outstanding
     })
 
-@api_router.delete("/loan-repayments/{repayment_id}")
+@api_router.delete("/loan-repayments/{repayment_id}", dependencies=[Depends(require_module("personal-loans"))])
 async def delete_loan_repayment(repayment_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(LoanRepayment).where(LoanRepayment.id == repayment_id)
     result = await session.execute(statement)
@@ -2027,7 +2124,7 @@ async def delete_loan_repayment(repayment_id: str, session: AsyncSession = Depen
     await session.commit()
     return {"message": "Repayment deleted successfully"}
 
-@api_router.post("/loan-repayments")
+@api_router.post("/loan-repayments", dependencies=[Depends(require_module("personal-loans"))])
 async def create_loan_repayment(input: LoanRepayment, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     # Auto-populate person_name from the associated loan
     loan_stmt = select(PersonalLoan).where(PersonalLoan.id == input.loan_id)
@@ -2045,7 +2142,7 @@ async def create_loan_repayment(input: LoanRepayment, session: AsyncSession = De
 # Analytics: Project Profit Distribution
 
 # Analytics: Project Profit Distribution
-@api_router.get("/analytics/project/{project_id}")
+@api_router.get("/analytics/project/{project_id}", dependencies=[Depends(require_any_module("projects", "reports"))])
 async def get_project_analytics(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(Project).where(Project.id == project_id)
     result = await session.execute(statement)
@@ -2132,7 +2229,7 @@ async def get_project_analytics(project_id: str, session: AsyncSession = Depends
         "discounts": jsonable_encoder(discounts)
     })
 
-@api_router.post("/projects/{project_id}/distribute-profit")
+@api_router.post("/projects/{project_id}/distribute-profit", dependencies=[Depends(require_module("projects"))])
 async def distribute_project_profit(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(Project).where(Project.id == project_id)
     result = await session.execute(statement)
@@ -2167,12 +2264,16 @@ class SavePartnerShareInput(PydanticBaseModel):
     partner_id: str
     profit_percentage: float
 
-@api_router.get("/partner-shares/completed-projects")
+@api_router.get("/partner-shares/completed-projects", dependencies=[Depends(require_module("partner-menu"))])
 async def get_partner_shares_completed_projects(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    # Fetch completed and cancelled projects
-    stmt = select(Project).where(
-        (Project.status == ProjectStatus.COMPLETED) | (Project.status == ProjectStatus.CANCELLED)
-    ).order_by(Project.created_at.desc())
+    # DB projectstatus enum labels: ACTIVE, COMPLETED, ON_HOLD (+ title-case variants).
+    # Do NOT bind ProjectStatus.CANCELLED — it is not a DB enum value and causes DataError 500.
+    status_text = cast(Project.status, String)
+    stmt = (
+        select(Project)
+        .where(status_text.in_(["COMPLETED", "Completed", "CANCELLED", "Cancelled"]))
+        .order_by(Project.created_at.desc())
+    )
     res = await session.execute(stmt)
     projects = res.scalars().all()
     
@@ -2185,7 +2286,8 @@ async def get_partner_shares_completed_projects(session: AsyncSession = Depends(
     
     for project in projects:
         # Calculate revised contract
-        if project.status == ProjectStatus.CANCELLED:
+        status_val = _enum_val(project.status).upper()
+        if status_val == "CANCELLED":
             # For cancelled projects, the revenue is the total received from customer payments
             pay_stmt = select(CustomerPayment).where(CustomerPayment.project_id == project.id)
             pay_res = await session.execute(pay_stmt)
@@ -2283,7 +2385,7 @@ async def get_partner_shares_completed_projects(session: AsyncSession = Depends(
         "partners": [{"id": p.id, "name": p.name, "total_settled": partner_settlements.get(p.id, 0.0)} for p in partners]
     }
 
-@api_router.post("/partner-shares")
+@api_router.post("/partner-shares", dependencies=[Depends(require_module("partner-menu"))])
 async def save_partner_share(input: SavePartnerShareInput, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     # Verify project exists
     proj = await session.get(Project, input.project_id)
@@ -2308,7 +2410,7 @@ async def save_partner_share(input: SavePartnerShareInput, session: AsyncSession
     await session.commit()
     return {"status": "success"}
 
-@api_router.delete("/partner-shares/{share_id}")
+@api_router.delete("/partner-shares/{share_id}", dependencies=[Depends(require_module("partner-menu"))])
 async def delete_partner_share(share_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     share = await session.get(PartnerShare, share_id)
     if not share: raise HTTPException(status_code=404, detail="Partner share mapping not found")
@@ -2317,14 +2419,14 @@ async def delete_partner_share(share_id: str, session: AsyncSession = Depends(ge
     return {"status": "success"}
 
 # Vendor Project Contract Routes
-@api_router.post("/vendor-contracts")
+@api_router.post("/vendor-contracts", dependencies=[Depends(require_module("vendors"))])
 async def create_vendor_contract(input: VendorContract, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     session.add(input)
     await session.commit()
     await session.refresh(input)
     return input
 
-@api_router.get("/vendor-contracts")
+@api_router.get("/vendor-contracts", dependencies=[Depends(require_any_module("vendors", "vendor-payments"))])
 async def get_vendor_contracts(vendor_id: Optional[str] = None, project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(VendorContract)
     if vendor_id:
@@ -2334,7 +2436,7 @@ async def get_vendor_contracts(vendor_id: Optional[str] = None, project_id: Opti
     result = await session.execute(statement)
     return result.scalars().all()
 
-@api_router.delete("/vendor-contracts/{contract_id}")
+@api_router.delete("/vendor-contracts/{contract_id}", dependencies=[Depends(require_module("vendors"))])
 async def delete_vendor_contract(contract_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     contract = await session.get(VendorContract, contract_id)
     if not contract: raise HTTPException(status_code=404, detail="Contract not found")
@@ -2343,20 +2445,20 @@ async def delete_vendor_contract(contract_id: str, session: AsyncSession = Depen
     return {"message": "Contract deleted"}
 
 # Customer Routes
-@api_router.post("/customers")
+@api_router.post("/customers", dependencies=[Depends(require_module("customer-payments"))])
 async def create_customer(input: Customer, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     session.add(input)
     await session.commit()
     await session.refresh(input)
     return input
 
-@api_router.get("/customers")
+@api_router.get("/customers", dependencies=[Depends(require_any_module("customer-payments", "inquiries"))])
 async def get_customers(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(Customer).order_by(Customer.name)
     result = await session.execute(statement)
     return result.scalars().all()
 
-@api_router.put("/customers/{customer_id}")
+@api_router.put("/customers/{customer_id}", dependencies=[Depends(require_module("customer-payments"))])
 async def update_customer(customer_id: str, input: Customer, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     customer = await session.get(Customer, customer_id)
     if not customer: raise HTTPException(status_code=404, detail="Customer not found")
@@ -2367,7 +2469,7 @@ async def update_customer(customer_id: str, input: Customer, session: AsyncSessi
     await session.refresh(customer)
     return customer
 
-@api_router.delete("/customers/{customer_id}")
+@api_router.delete("/customers/{customer_id}", dependencies=[Depends(require_module("customer-payments"))])
 async def delete_customer(customer_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     customer = await session.get(Customer, customer_id)
     if not customer: raise HTTPException(status_code=404, detail="Customer not found")
@@ -2376,7 +2478,7 @@ async def delete_customer(customer_id: str, session: AsyncSession = Depends(get_
     return {"message": "Customer deleted"}
 
 # Inquiry Routes
-@api_router.post("/inquiries")
+@api_router.post("/inquiries", dependencies=[Depends(require_module("inquiries"))])
 async def create_inquiry(input: Inquiry, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     input.inquiry_date = normalize_dt(input.inquiry_date)
     session.add(input)
@@ -2384,7 +2486,7 @@ async def create_inquiry(input: Inquiry, session: AsyncSession = Depends(get_ses
     await session.refresh(input)
     return input
 
-@api_router.get("/inquiries")
+@api_router.get("/inquiries", dependencies=[Depends(require_module("inquiries"))])
 async def get_inquiries(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     statement = select(Inquiry).order_by(Inquiry.inquiry_date.desc())
     result = await session.execute(statement)
@@ -2398,7 +2500,7 @@ async def get_inquiries(session: AsyncSession = Depends(get_session), current_us
         res.append(inc_dict)
     return res
 
-@api_router.put("/inquiries/{inquiry_id}")
+@api_router.put("/inquiries/{inquiry_id}", dependencies=[Depends(require_module("inquiries"))])
 async def update_inquiry(inquiry_id: str, input: Inquiry, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     inquiry = await session.get(Inquiry, inquiry_id)
     if not inquiry: raise HTTPException(status_code=404, detail="Inquiry not found")
@@ -2410,7 +2512,7 @@ async def update_inquiry(inquiry_id: str, input: Inquiry, session: AsyncSession 
     await session.refresh(inquiry)
     return inquiry
 
-@api_router.delete("/inquiries/{inquiry_id}")
+@api_router.delete("/inquiries/{inquiry_id}", dependencies=[Depends(require_module("inquiries"))])
 async def delete_inquiry(inquiry_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     inquiry = await session.get(Inquiry, inquiry_id)
     if not inquiry: raise HTTPException(status_code=404, detail="Inquiry not found")
@@ -2418,7 +2520,7 @@ async def delete_inquiry(inquiry_id: str, session: AsyncSession = Depends(get_se
     await session.commit()
     return {"message": "Inquiry deleted"}
 
-@api_router.put("/vendor-contracts/{contract_id}")
+@api_router.put("/vendor-contracts/{contract_id}", dependencies=[Depends(require_module("vendors"))])
 async def update_vendor_contract(contract_id: str, input: VendorContract, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     contract = await session.get(VendorContract, contract_id)
     if not contract: raise HTTPException(status_code=404, detail="Contract not found")
@@ -2431,7 +2533,7 @@ async def update_vendor_contract(contract_id: str, input: VendorContract, sessio
     await session.refresh(contract)
     return contract
 
-@api_router.get("/projects/{project_id}/ledger")
+@api_router.get("/projects/{project_id}/ledger", dependencies=[Depends(require_module("projects"))])
 async def get_project_ledger(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     try:
         # 1. Get Project Details
@@ -2680,6 +2782,18 @@ async def import_from_excel(
     staff_id: Optional[str] = Query(None),
     session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)
 ):
+    modules = IMPORT_ENTITY_MODULES.get(entity_type)
+    if not modules:
+        raise HTTPException(status_code=400, detail="Unsupported entity type")
+    if current_user.role != Role.ADMIN:
+        allowed = False
+        for module_id in modules:
+            if await _user_has_module(session, current_user, module_id):
+                allowed = True
+                break
+        if not allowed:
+            raise HTTPException(status_code=403, detail="Not enough permissions")
+
     if not file.filename.endswith(('.xlsx', '.xls')):
         raise HTTPException(status_code=400, detail="Invalid file format. Please upload an Excel file.")
 
@@ -2858,42 +2972,52 @@ async def get_dashboard_analytics(
     months: Optional[str] = None, 
     session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)
 ):
+    # Any logged-in user may call this. Financial totals require "dashboard" (ADMIN always).
+    show_financials = await _user_has_module(session, current_user, "dashboard")
+
     # Aggregates for dashboard
     projects_res = await session.execute(select(Project))
     projects = projects_res.scalars().all()
     
-    cust_stmt = select(CustomerPayment)
-    vend_stmt = select(VendorPayment)
-    exp_stmt = select(GeneralExpense)
-    staff_exp_stmt = select(StaffTransaction).where(StaffTransaction.transaction_type == StaffTransactionType.EXPENSE)
-    
-    if year:
-        cust_stmt = cust_stmt.where(extract('year', CustomerPayment.payment_date) == year)
-        vend_stmt = vend_stmt.where(extract('year', VendorPayment.payment_date) == year)
-        exp_stmt = exp_stmt.where(extract('year', GeneralExpense.date) == year)
-        staff_exp_stmt = staff_exp_stmt.where(extract('year', StaffTransaction.transaction_date) == year)
-    
-    if months:
-        month_list = [int(m) for m in months.split(',')]
-        cust_stmt = cust_stmt.where(extract('month', CustomerPayment.payment_date).in_(month_list))
-        vend_stmt = vend_stmt.where(extract('month', VendorPayment.payment_date).in_(month_list))
-        exp_stmt = exp_stmt.where(extract('month', GeneralExpense.date).in_(month_list))
-        staff_exp_stmt = staff_exp_stmt.where(extract('month', StaffTransaction.transaction_date).in_(month_list))
+    total_revenue = None
+    total_project_expenses = None
+    total_general_expenses = None
+    total_profit = None
 
-    cust_payments_res = await session.execute(cust_stmt)
-    total_revenue = sum(p.amount for p in cust_payments_res.scalars().all())
-    
-    vend_payments_res = await session.execute(vend_stmt)
-    total_vendor_payments = sum(p.amount for p in vend_payments_res.scalars().all())
-    
-    gen_expenses_res = await session.execute(exp_stmt)
-    total_general_expenses = sum(p.amount for p in gen_expenses_res.scalars().all())
+    if show_financials:
+        cust_stmt = select(CustomerPayment)
+        vend_stmt = select(VendorPayment)
+        exp_stmt = select(GeneralExpense)
+        staff_exp_stmt = select(StaffTransaction).where(StaffTransaction.transaction_type == StaffTransactionType.EXPENSE)
+        
+        if year:
+            cust_stmt = cust_stmt.where(extract('year', CustomerPayment.payment_date) == year)
+            vend_stmt = vend_stmt.where(extract('year', VendorPayment.payment_date) == year)
+            exp_stmt = exp_stmt.where(extract('year', GeneralExpense.date) == year)
+            staff_exp_stmt = staff_exp_stmt.where(extract('year', StaffTransaction.transaction_date) == year)
+        
+        month_list = None
+        if months:
+            month_list = [int(m) for m in months.split(',')]
+            cust_stmt = cust_stmt.where(extract('month', CustomerPayment.payment_date).in_(month_list))
+            vend_stmt = vend_stmt.where(extract('month', VendorPayment.payment_date).in_(month_list))
+            exp_stmt = exp_stmt.where(extract('month', GeneralExpense.date).in_(month_list))
+            staff_exp_stmt = staff_exp_stmt.where(extract('month', StaffTransaction.transaction_date).in_(month_list))
 
-    staff_expenses_res = await session.execute(staff_exp_stmt)
-    total_staff_expenses = sum(p.amount for p in staff_expenses_res.scalars().all())
-    
-    total_project_expenses = total_vendor_payments + total_staff_expenses
-    total_profit = total_revenue - total_project_expenses - total_general_expenses
+        cust_payments_res = await session.execute(cust_stmt)
+        total_revenue = sum(p.amount for p in cust_payments_res.scalars().all())
+        
+        vend_payments_res = await session.execute(vend_stmt)
+        total_vendor_payments = sum(p.amount for p in vend_payments_res.scalars().all())
+        
+        gen_expenses_res = await session.execute(exp_stmt)
+        total_general_expenses = sum(p.amount for p in gen_expenses_res.scalars().all())
+
+        staff_expenses_res = await session.execute(staff_exp_stmt)
+        total_staff_expenses = sum(p.amount for p in staff_expenses_res.scalars().all())
+        
+        total_project_expenses = total_vendor_payments + total_staff_expenses
+        total_profit = total_revenue - total_project_expenses - total_general_expenses
     
     active_projects = len([p for p in projects if p.status == ProjectStatus.ACTIVE])
     
@@ -2902,6 +3026,7 @@ async def get_dashboard_analytics(
     if year:
         inc_stmt = inc_stmt.where(extract('year', Inquiry.inquiry_date) == year)
     if months:
+        month_list = [int(m) for m in months.split(',')]
         inc_stmt = inc_stmt.where(extract('month', Inquiry.inquiry_date).in_(month_list))
     
     inquiries_list = (await session.execute(inc_stmt)).scalars().all()
@@ -3041,7 +3166,7 @@ async def delete_user(user_id: str, session: AsyncSession = Depends(get_session)
     return {"message": "User deleted successfully"}
 
 # Master Management Routes
-@api_router.get("/masters/vendor-types")
+@api_router.get("/masters/vendor-types", dependencies=[Depends(require_any_module("vendors", "vendor-payments", "master-settings"))])
 async def get_vendor_types(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     result = await session.execute(select(VendorTypeMaster).order_by(VendorTypeMaster.name))
     return result.scalars().all()
@@ -3061,7 +3186,7 @@ async def delete_vendor_type(vt_id: str, session: AsyncSession = Depends(get_ses
     await session.commit()
     return {"message": "Vendor type deleted"}
 
-@api_router.get("/masters/designations")
+@api_router.get("/masters/designations", dependencies=[Depends(require_any_module("staff-menu", "partner-menu", "master-settings"))])
 async def get_designations(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     result = await session.execute(select(DesignationMaster).order_by(DesignationMaster.name))
     return result.scalars().all()
@@ -3130,12 +3255,45 @@ def _fmt_date(value) -> str:
 def _enum_val(value):
     return value.value if hasattr(value, "value") else (str(value) if value is not None else "")
 
+# Global search result type -> module(s). ADMIN sees all types.
+# type              | modules (any)
+# project           | projects
+# customer          | customer-payments, inquiries
+# inquiry           | inquiries
+# vendor            | vendors, vendor-payments
+# customer_payment  | customer-payments, projects
+# vendor_payment    | vendor-payments
+# staff_transaction | staff-menu, partner-menu
+# loan_repayment    | personal-loans
+# general_expense   | general-expenses
+# loose_expense     | vendors-menu
+# service_expense   | service-expenses
+# staff             | staff-menu, partner-menu
+# personal_loan     | personal-loans
+SEARCH_TYPE_MODULES = {
+    "project": ("projects",),
+    "customer": ("customer-payments", "inquiries"),
+    "inquiry": ("inquiries",),
+    "vendor": ("vendors", "vendor-payments"),
+    "customer_payment": ("customer-payments", "projects"),
+    "vendor_payment": ("vendor-payments",),
+    "staff_transaction": ("staff-menu", "partner-menu"),
+    "loan_repayment": ("personal-loans",),
+    "general_expense": ("general-expenses",),
+    "loose_expense": ("vendors-menu",),
+    "service_expense": ("service-expenses",),
+    "staff": ("staff-menu", "partner-menu"),
+    "personal_loan": ("personal-loans",),
+}
+
+
 async def _allowed_modules(session: AsyncSession, user: User):
-    if (user.role or "").upper() == "ADMIN":
+    if user.role == Role.ADMIN:
         return None
+    role_value = user.role.value if isinstance(user.role, Role) else str(user.role)
     result = await session.execute(
         select(PermissionMapping).where(
-            PermissionMapping.role == user.role,
+            PermissionMapping.role == role_value,
             PermissionMapping.is_enabled == True,
         )
     )
@@ -3145,6 +3303,10 @@ def _can_access(allowed, *module_ids: str) -> bool:
     if allowed is None:
         return True
     return any(m in allowed for m in module_ids)
+
+def _can_search_type(allowed, result_type: str) -> bool:
+    modules = SEARCH_TYPE_MODULES.get(result_type, ())
+    return _can_access(allowed, *modules) if modules else False
 
 @api_router.get("/search")
 async def global_search(
@@ -3162,7 +3324,7 @@ async def global_search(
     groups = []
 
     # Projects
-    if _can_access(allowed, "projects"):
+    if _can_search_type(allowed, "project"):
         result = await session.execute(
             select(Project)
             .where(_ilike_cols(
@@ -3194,7 +3356,7 @@ async def global_search(
             })
 
     # Clients
-    if _can_access(allowed, "inquiries", "projects"):
+    if _can_search_type(allowed, "customer"):
         result = await session.execute(
             select(Customer)
             .where(_ilike_cols(
@@ -3224,7 +3386,7 @@ async def global_search(
             })
 
     # Inquiries
-    if _can_access(allowed, "inquiries"):
+    if _can_search_type(allowed, "inquiry"):
         result = await session.execute(
             select(Inquiry, Customer)
             .join(Customer, Customer.id == Inquiry.customer_id)
@@ -3262,7 +3424,7 @@ async def global_search(
             })
 
     # Agencies / Vendors
-    if _can_access(allowed, "vendors", "vendors-menu"):
+    if _can_search_type(allowed, "vendor"):
         result = await session.execute(
             select(Vendor)
             .where(_ilike_cols(
@@ -3293,7 +3455,7 @@ async def global_search(
 
     # Transactions (payments + staff tx + loan repayments)
     tx_results = []
-    if _can_access(allowed, "customer-payments", "projects"):
+    if _can_search_type(allowed, "customer_payment"):
         result = await session.execute(
             select(CustomerPayment, Project)
             .join(Project, Project.id == CustomerPayment.project_id)
@@ -3321,7 +3483,7 @@ async def global_search(
                 "open": {"modal": "customer-payment", "id": pay.id},
             })
 
-    if _can_access(allowed, "vendor-payments", "vendors", "vendors-menu"):
+    if _can_search_type(allowed, "vendor_payment"):
         result = await session.execute(
             select(VendorPayment, Vendor, Project)
             .join(Vendor, Vendor.id == VendorPayment.vendor_id)
@@ -3350,7 +3512,7 @@ async def global_search(
                 "open": {"modal": "vendor-payment", "id": pay.id},
             })
 
-    if _can_access(allowed, "staff-menu", "staff", "partner-menu", "employees"):
+    if _can_search_type(allowed, "staff_transaction"):
         result = await session.execute(
             select(StaffTransaction)
             .where(_ilike_cols(
@@ -3379,7 +3541,7 @@ async def global_search(
                 "open": {"modal": "staff-transaction", "id": tx.id},
             })
 
-    if _can_access(allowed, "personal-loans"):
+    if _can_search_type(allowed, "loan_repayment"):
         result = await session.execute(
             select(LoanRepayment, PersonalLoan)
             .join(PersonalLoan, PersonalLoan.id == LoanRepayment.loan_id)
@@ -3415,7 +3577,7 @@ async def global_search(
 
     # Expenses
     exp_results = []
-    if _can_access(allowed, "general-expenses", "expenses"):
+    if _can_search_type(allowed, "general_expense"):
         result = await session.execute(
             select(GeneralExpense)
             .where(_ilike_cols(
@@ -3441,7 +3603,7 @@ async def global_search(
                 "open": {"modal": "general-expense", "id": e.id},
             })
 
-    if _can_access(allowed, "loose-expenses", "vendors-menu", "vendors", "expenses"):
+    if _can_search_type(allowed, "loose_expense"):
         result = await session.execute(
             select(LooseExpense, Project)
             .join(Project, Project.id == LooseExpense.project_id)
@@ -3467,7 +3629,7 @@ async def global_search(
                 "open": {"modal": "loose-expense", "id": e.id},
             })
 
-    if _can_access(allowed, "service-expenses", "expenses"):
+    if _can_search_type(allowed, "service_expense"):
         result = await session.execute(
             select(ServiceExpense)
             .where(_ilike_cols(
@@ -3501,7 +3663,7 @@ async def global_search(
         })
 
     # Staff
-    if _can_access(allowed, "staff-menu", "staff", "partner-menu", "employees"):
+    if _can_search_type(allowed, "staff"):
         result = await session.execute(
             select(Staff)
             .where(_ilike_cols(
@@ -3533,7 +3695,7 @@ async def global_search(
             })
 
     # Loans
-    if _can_access(allowed, "personal-loans"):
+    if _can_search_type(allowed, "personal_loan"):
         result = await session.execute(
             select(PersonalLoan)
             .where(_ilike_cols(
