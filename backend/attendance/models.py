@@ -72,6 +72,7 @@ class OfficeLocation(SQLModel, table=True):
     address: Optional[str] = None
     latitude: float
     longitude: float
+    geofence_m: Optional[int] = Field(default=None)  # optional override; null = use policy
     is_active: bool = Field(default=True)
     created_at: datetime = naive_dt(default_factory=_utcnow_naive)
     updated_at: datetime = naive_dt(default_factory=_utcnow_naive)

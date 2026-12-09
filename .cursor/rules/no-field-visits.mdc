@@ -1,0 +1,10 @@
+---
+description: Field visits are out of scope unless explicitly requested
+alwaysApply: true
+---
+
+# Field visits — out of scope
+
+- Do **not** add visit models, DB tables, Alembic revisions, API endpoints, or UI for field visits / site visits unless the user explicitly asks.
+- Ignore `approve_visits` / visit-related policy flags for new feature work beyond leaving existing columns untouched.
+- Prefer attendance check-in/out, leave, WFH, and tasks instead of inventing a visits module.
