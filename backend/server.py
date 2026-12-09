@@ -41,6 +41,7 @@ from core.deps import (  # noqa: E402
     user_has_module,
 )
 from attendance.router import router as attendance_router  # noqa: E402
+from attendance import models as attendance_models  # noqa: E402,F401
 from tasks.router import router as tasks_router  # noqa: E402
 
 def naive_dt(**kwargs):
@@ -56,9 +57,44 @@ async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Create tables on startup
+    # Create tables on startup — legacy app tables only.
+    # Attendance/tasks (and future feature packages) register on SQLModel.metadata
+    # when imported, but must be created ONLY by Alembic migrations. Passing an
+    # explicit tables=[...] list keeps create_all from inventing those schemas
+    # (and their enums) ahead of reviewed revisions.
     async with engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.create_all)
+        def _create_legacy_tables(sync_conn):
+            SQLModel.metadata.create_all(
+                sync_conn,
+                tables=[
+                    Customer.__table__,
+                    Inquiry.__table__,
+                    VendorTypeMaster.__table__,
+                    DesignationMaster.__table__,
+                    PermissionMapping.__table__,
+                    PartnerShare.__table__,
+                    ProjectScope.__table__,
+                    Project.__table__,
+                    Vendor.__table__,
+                    VendorPayment.__table__,
+                    VendorContract.__table__,
+                    CustomerPayment.__table__,
+                    GeneralExpense.__table__,
+                    LooseExpense.__table__,
+                    ServiceExpense.__table__,
+                    Staff.__table__,
+                    StaffTransaction.__table__,
+                    PersonMaster.__table__,
+                    PersonalLoan.__table__,
+                    LoanRepayment.__table__,
+                    LoosePurchase.__table__,
+                    ProjectAdditionalWork.__table__,
+                    ProjectDiscount.__table__,
+                    User.__table__,
+                ],
+            )
+
+        await conn.run_sync(_create_legacy_tables)
         
         # Legacy startup ALTER/UPDATE patches (kept for existing installs).
         # New schema changes must use Alembic migrations under backend/alembic/versions/
