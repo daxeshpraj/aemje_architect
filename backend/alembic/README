@@ -1,0 +1,37 @@
+# Alembic migrations (Aemje backend)
+
+Schema changes go here. Do **not** add new `ALTER TABLE` statements to `server.py` lifespan.
+
+## Existing database (baseline)
+
+The first revision (`baseline_current_schema`) is intentionally empty: it documents that the live database already matches the app’s current schema.
+
+On a database that already has all tables (production/local restore), **do not** run `upgrade` for the baseline — stamp instead:
+
+```bash
+cd backend
+# activate venv first
+alembic stamp head
+```
+
+That writes the current revision id into `alembic_version` without running DDL.
+
+## Fresh / empty database
+
+Prefer:
+
+```bash
+alembic upgrade head
+```
+
+Then start the API. (Startup `create_all` + legacy ALTER list may still run until those are removed later.)
+
+## New changes
+
+```bash
+alembic revision --autogenerate -m "short_description"
+# review the generated file under alembic/versions/
+alembic upgrade head
+```
+
+`DATABASE_URL` is read from `backend/.env` (async `postgresql+asyncpg://...`).

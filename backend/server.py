@@ -50,7 +50,9 @@ async def lifespan(app: FastAPI):
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
         
-        # Add missing columns to existing tables if they don't exist
+        # Legacy startup ALTER/UPDATE patches (kept for existing installs).
+        # New schema changes must use Alembic migrations under backend/alembic/versions/
+        # (see local_setup_guide.md). Do not add new statements to this list.
         migrations = [
             "ALTER TABLE vendor ADD COLUMN IF NOT EXISTS vendor_type_id VARCHAR",
             "ALTER TABLE staff ADD COLUMN IF NOT EXISTS designation_id VARCHAR",
@@ -2266,14 +2268,10 @@ class SavePartnerShareInput(PydanticBaseModel):
 
 @api_router.get("/partner-shares/completed-projects", dependencies=[Depends(require_module("partner-menu"))])
 async def get_partner_shares_completed_projects(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    # DB projectstatus enum labels: ACTIVE, COMPLETED, ON_HOLD (+ title-case variants).
-    # Do NOT bind ProjectStatus.CANCELLED — it is not a DB enum value and causes DataError 500.
-    status_text = cast(Project.status, String)
-    stmt = (
-        select(Project)
-        .where(status_text.in_(["COMPLETED", "Completed", "CANCELLED", "Cancelled"]))
-        .order_by(Project.created_at.desc())
-    )
+    # Requires Alembic migration add_cancelled_project_status (CANCELLED on projectstatus).
+    stmt = select(Project).where(
+        (Project.status == ProjectStatus.COMPLETED) | (Project.status == ProjectStatus.CANCELLED)
+    ).order_by(Project.created_at.desc())
     res = await session.execute(stmt)
     projects = res.scalars().all()
     
@@ -2286,8 +2284,7 @@ async def get_partner_shares_completed_projects(session: AsyncSession = Depends(
     
     for project in projects:
         # Calculate revised contract
-        status_val = _enum_val(project.status).upper()
-        if status_val == "CANCELLED":
+        if project.status == ProjectStatus.CANCELLED:
             # For cancelled projects, the revenue is the total received from customer payments
             pay_stmt = select(CustomerPayment).where(CustomerPayment.project_id == project.id)
             pay_res = await session.execute(pay_stmt)

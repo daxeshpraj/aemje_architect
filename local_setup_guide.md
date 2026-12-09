@@ -89,10 +89,32 @@ cd aemje_architect
    ```
    *(Be sure to replace `<your-password>` with your actual local PostgreSQL password and set a strong `JWT_SECRET_KEY`. Note: if your password contains special characters like `#`, `@`, or `$`, make sure they are URL-encoded. E.g., `$` is encoded as `%24`)*
 
-6. **Migrate uploaded attachments (Optional)**:
+6. **Database migrations (Alembic)**:
+   Schema changes are managed under `backend/alembic/`. New tables/columns must be added via Alembic — do not add new `ALTER` statements to `server.py` lifespan.
+
+   From `backend/` with the venv active and `DATABASE_URL` set in `.env`:
+
+   * **Existing DB (already has tables)** — mark the empty baseline as applied without running DDL:
+     ```bash
+     alembic stamp head
+     ```
+     See also `backend/alembic/README`.
+
+   * **Apply migrations** (after new revisions exist, or on a DB that should run them):
+     ```bash
+     alembic upgrade head
+     ```
+
+   * **Create a new revision** after changing SQLModel models in `server.py`:
+     ```bash
+     alembic revision --autogenerate -m "describe_your_change"
+     ```
+     Review the file under `alembic/versions/`, edit if needed, then run `alembic upgrade head`.
+
+7. **Migrate uploaded attachments (Optional)**:
    Copy the `backend/uploads` directory from the server to your local machine's `backend/uploads` folder if you want to keep previously uploaded receipt files and images.
 
-7. **Run the backend server**:
+8. **Run the backend server**:
    ```bash
    uvicorn server:app --reload --port 8000
    ```
