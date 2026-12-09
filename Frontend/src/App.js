@@ -24,6 +24,19 @@ import Inquiries from "@/components/Inquiries";
 import PartnerProfitSharing from "@/components/PartnerProfitSharing";
 import DatabaseBackup from "@/components/DatabaseBackup";
 import GlobalSearch from "@/components/GlobalSearch";
+import {
+  MyAttendance,
+  Approvals,
+  AttendanceReports,
+  LiveTracker,
+  WorkplaceSettings,
+} from "@/components/attendance";
+import {
+  MyTasks,
+  AllTasks,
+  MyReviews,
+  TaskSettings,
+} from "@/components/tasks";
 import { Toaster } from "@/components/ui/sonner";
 import {
   ChevronDown,
@@ -50,9 +63,47 @@ import {
   MessageSquare,
   Database,
   Search,
+  Clock,
+  ListTodo,
 } from "lucide-react";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
+
+// Page id → RoleManagement module id (must match PageWrapper gates).
+const PAGE_GATE = {
+  dashboard: "dashboard",
+  projects: "projects",
+  billing: "projects",
+  inquiries: "inquiries",
+  "customer-payments": "customer-payments",
+  vendors: "vendors",
+  "vendor-payments": "vendor-payments",
+  "loose-expenses": "vendors-menu",
+  employees: "staff-menu",
+  "staff-advances": "staff-menu",
+  "staff-cash": "staff-menu",
+  "staff-accounts": "staff-menu",
+  "partner-master": "partner-menu",
+  "partner-ledger": "partner-menu",
+  "partner-profit-sharing": "partner-menu",
+  "my-attendance": "attendance",
+  "attendance-live": "attendance-admin",
+  "attendance-approvals": "attendance-admin",
+  "attendance-reports": "attendance-admin",
+  "workplace-settings": "attendance-admin",
+  "my-tasks": "tasks",
+  "my-reviews": "tasks",
+  "all-tasks": "tasks-admin",
+  "task-settings": "tasks-admin",
+  "personal-loans": "personal-loans",
+  "general-expenses": "general-expenses",
+  "service-expenses": "service-expenses",
+  reports: "reports",
+  "user-management": "user-management",
+  "role-management": "role-management",
+  "master-settings": "master-settings",
+  "database-backup": "database-backup",
+};
 
 // Configure axios to send the token with every request
 axios.interceptors.request.use(
@@ -269,6 +320,8 @@ function App() {
     "projects-menu": true,
     "vendors-menu": true,
     "staff-menu": true,
+    "attendance-menu": false,
+    "tasks-menu": false,
   });
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [hovering, setHovering] = useState(false);
@@ -409,17 +462,18 @@ function App() {
       .map(p => p.module_id);
   }, [user, permissions]);
 
+  const isAllowedPage = useMemo(() => {
+    return (pageId) => {
+      if (!user) return false;
+      if (user.role === "ADMIN") return true;
+      if (pageId === "global-search" || pageId === "dashboard") return true;
+      const gate = PAGE_GATE[pageId] || pageId;
+      return allowedModules.includes(gate);
+    };
+  }, [user, allowedModules]);
+
   const menuItems = useMemo(() => {
     if (!user) return [];
-    const isAllowed = (item) => {
-      if (user.role === 'ADMIN') return true;
-      if (item.id === 'global-search' || item.id === 'dashboard') return true;
-      if (item.type === "single") return allowedModules.includes(item.id);
-      if (item.type === "group") {
-        return item.items.some(subItem => allowedModules.includes(subItem.id)) || allowedModules.includes(item.id);
-      }
-      return false;
-    };
     const items = [
       { id: "dashboard", label: "Dashboard", icon: LayoutDashboard, type: "single" },
       { id: "global-search", label: "Global Search", icon: Search, type: "single" },
@@ -436,6 +490,19 @@ function App() {
         { id: "partner-ledger", label: "Partner Accounts Ledger" },
         { id: "partner-profit-sharing", label: "Partner Profit Sharing" }
       ] },
+      { id: "attendance-menu", label: "Attendance", icon: Clock, type: "group", items: [
+        { id: "my-attendance", label: "My Attendance" },
+        { id: "attendance-approvals", label: "Approvals" },
+        { id: "attendance-reports", label: "Reports" },
+        { id: "attendance-live", label: "Live Tracker" },
+        { id: "workplace-settings", label: "Workplace Settings" },
+      ] },
+      { id: "tasks-menu", label: "Tasks", icon: ListTodo, type: "group", items: [
+        { id: "my-tasks", label: "My Tasks" },
+        { id: "all-tasks", label: "All Tasks" },
+        { id: "my-reviews", label: "My Reviews" },
+        { id: "task-settings", label: "Task Settings" },
+      ] },
       { id: "personal-loans", label: "Loans & Help", icon: HandCoins, type: "single" },
       { id: "general-expenses", label: "Office Expenses", icon: Wallet, type: "single" },
       { id: "service-expenses", label: "Turnkey Common Expenses", icon: ReceiptText, type: "single" },
@@ -445,8 +512,24 @@ function App() {
       { id: "master-settings", label: "Master Settings", icon: Settings, type: "single" },
       { id: "database-backup", label: "Database Backup", icon: Database, type: "single" },
     ];
-    return items.filter(item => isAllowed(item));
-  }, [user, allowedModules]);
+
+    if (user.role === "ADMIN") return items;
+
+    return items
+      .map((item) => {
+        if (item.type !== "group") return item;
+        return {
+          ...item,
+          items: item.items.filter((sub) => isAllowedPage(sub.id)),
+        };
+      })
+      .filter((item) => {
+        if (item.id === "global-search" || item.id === "dashboard") return true;
+        if (item.type === "single") return isAllowedPage(item.id);
+        if (item.type === "group") return item.items.length > 0;
+        return false;
+      });
+  }, [user, isAllowedPage]);
 
   const isCollapsed = collapsed && !hovering;
 
@@ -460,12 +543,6 @@ function App() {
       openTarget: searchOpenTarget,
       onOpenTargetConsumed: clearSearchOpenTarget,
     };
-    const isAllowedPage = (id) => {
-      if (user.role === 'ADMIN') return true;
-      if (id === 'global-search' || id === 'dashboard') return true;
-      return allowedModules.includes(id);
-    };
-
     return (
       <>
         <PageWrapper id="dashboard" currentPage={currentPage} allowed={isAllowedPage('dashboard')}><Dashboard refreshTrigger={refreshTrigger} onNavigate={handleNavigate} /></PageWrapper>
@@ -477,23 +554,32 @@ function App() {
         <PageWrapper id="vendors" currentPage={currentPage} allowed={isAllowedPage('vendors')}><Vendors {...commonProps} /></PageWrapper>
         <PageWrapper id="vendor-payments" currentPage={currentPage} allowed={isAllowedPage('vendor-payments')}><VendorPayments {...commonProps} /></PageWrapper>
         <PageWrapper id="customer-payments" currentPage={currentPage} allowed={isAllowedPage('customer-payments')}><CustomerPayments {...commonProps} /></PageWrapper>
-        <PageWrapper id="billing" currentPage={currentPage} allowed={isAllowedPage('projects')}><Billing {...commonProps} /></PageWrapper>
+        <PageWrapper id="billing" currentPage={currentPage} allowed={isAllowedPage('billing')}><Billing {...commonProps} /></PageWrapper>
         <PageWrapper id="general-expenses" currentPage={currentPage} allowed={isAllowedPage('general-expenses')}><GeneralExpenses {...commonProps} /></PageWrapper>
         <PageWrapper id="service-expenses" currentPage={currentPage} allowed={isAllowedPage('service-expenses')}><ServiceExpenses {...commonProps} /></PageWrapper>
         <PageWrapper id="reports" currentPage={currentPage} allowed={isAllowedPage('reports')}><Reports {...commonProps} /></PageWrapper>
-        <PageWrapper id="employees" currentPage={currentPage} allowed={isAllowedPage('staff-menu')}><Staff {...commonProps} staffTypeFilter="EMPLOYEE" /></PageWrapper>
-        <PageWrapper id="partner-master" currentPage={currentPage} allowed={isAllowedPage('partner-menu')}><Staff {...commonProps} staffTypeFilter="PARTNER" /></PageWrapper>
-        <PageWrapper id="staff-advances" currentPage={currentPage} allowed={isAllowedPage('staff-menu')}><StaffTransactions {...commonProps} ledgerType="BANK" staffTypeFilter="EMPLOYEE" /></PageWrapper>
-        <PageWrapper id="staff-cash" currentPage={currentPage} allowed={isAllowedPage('staff-menu')}><StaffTransactions {...commonProps} ledgerType="CASH" staffTypeFilter="EMPLOYEE" /></PageWrapper>
-        <PageWrapper id="staff-accounts" currentPage={currentPage} allowed={isAllowedPage('staff-menu')}><StaffAccounts {...commonProps} staffTypeFilter="EMPLOYEE" /></PageWrapper>
-        <PageWrapper id="partner-ledger" currentPage={currentPage} allowed={isAllowedPage('partner-menu')}><StaffAccounts {...commonProps} staffTypeFilter="PARTNER" /></PageWrapper>
-        <PageWrapper id="partner-profit-sharing" currentPage={currentPage} allowed={isAllowedPage('partner-menu')}><PartnerProfitSharing {...commonProps} /></PageWrapper>
+        <PageWrapper id="employees" currentPage={currentPage} allowed={isAllowedPage('employees')}><Staff {...commonProps} staffTypeFilter="EMPLOYEE" /></PageWrapper>
+        <PageWrapper id="partner-master" currentPage={currentPage} allowed={isAllowedPage('partner-master')}><Staff {...commonProps} staffTypeFilter="PARTNER" /></PageWrapper>
+        <PageWrapper id="staff-advances" currentPage={currentPage} allowed={isAllowedPage('staff-advances')}><StaffTransactions {...commonProps} ledgerType="BANK" staffTypeFilter="EMPLOYEE" /></PageWrapper>
+        <PageWrapper id="staff-cash" currentPage={currentPage} allowed={isAllowedPage('staff-cash')}><StaffTransactions {...commonProps} ledgerType="CASH" staffTypeFilter="EMPLOYEE" /></PageWrapper>
+        <PageWrapper id="staff-accounts" currentPage={currentPage} allowed={isAllowedPage('staff-accounts')}><StaffAccounts {...commonProps} staffTypeFilter="EMPLOYEE" /></PageWrapper>
+        <PageWrapper id="partner-ledger" currentPage={currentPage} allowed={isAllowedPage('partner-ledger')}><StaffAccounts {...commonProps} staffTypeFilter="PARTNER" /></PageWrapper>
+        <PageWrapper id="partner-profit-sharing" currentPage={currentPage} allowed={isAllowedPage('partner-profit-sharing')}><PartnerProfitSharing {...commonProps} /></PageWrapper>
         <PageWrapper id="personal-loans" currentPage={currentPage} allowed={isAllowedPage('personal-loans')}><PersonalLoans {...commonProps} /></PageWrapper>
         <PageWrapper id="user-management" currentPage={currentPage} allowed={isAllowedPage('user-management')}><UserManagement {...commonProps} /></PageWrapper>
         <PageWrapper id="role-management" currentPage={currentPage} allowed={isAllowedPage('role-management')}><RoleManagement {...commonProps} /></PageWrapper>
         <PageWrapper id="master-settings" currentPage={currentPage} allowed={isAllowedPage('master-settings')}><MasterSettings {...commonProps} /></PageWrapper>
         <PageWrapper id="database-backup" currentPage={currentPage} allowed={isAllowedPage('database-backup')}><DatabaseBackup {...commonProps} /></PageWrapper>
-        <PageWrapper id="loose-expenses" currentPage={currentPage} allowed={isAllowedPage('vendors-menu')}><LooseExpenses {...commonProps} /></PageWrapper>
+        <PageWrapper id="loose-expenses" currentPage={currentPage} allowed={isAllowedPage('loose-expenses')}><LooseExpenses {...commonProps} /></PageWrapper>
+        <PageWrapper id="my-attendance" currentPage={currentPage} allowed={isAllowedPage('my-attendance')}><MyAttendance {...commonProps} /></PageWrapper>
+        <PageWrapper id="attendance-approvals" currentPage={currentPage} allowed={isAllowedPage('attendance-approvals')}><Approvals {...commonProps} /></PageWrapper>
+        <PageWrapper id="attendance-reports" currentPage={currentPage} allowed={isAllowedPage('attendance-reports')}><AttendanceReports {...commonProps} /></PageWrapper>
+        <PageWrapper id="attendance-live" currentPage={currentPage} allowed={isAllowedPage('attendance-live')}><LiveTracker {...commonProps} /></PageWrapper>
+        <PageWrapper id="workplace-settings" currentPage={currentPage} allowed={isAllowedPage('workplace-settings')}><WorkplaceSettings {...commonProps} /></PageWrapper>
+        <PageWrapper id="my-tasks" currentPage={currentPage} allowed={isAllowedPage('my-tasks')}><MyTasks {...commonProps} /></PageWrapper>
+        <PageWrapper id="all-tasks" currentPage={currentPage} allowed={isAllowedPage('all-tasks')}><AllTasks {...commonProps} /></PageWrapper>
+        <PageWrapper id="my-reviews" currentPage={currentPage} allowed={isAllowedPage('my-reviews')}><MyReviews {...commonProps} /></PageWrapper>
+        <PageWrapper id="task-settings" currentPage={currentPage} allowed={isAllowedPage('task-settings')}><TaskSettings {...commonProps} /></PageWrapper>
       </>
     );
   };

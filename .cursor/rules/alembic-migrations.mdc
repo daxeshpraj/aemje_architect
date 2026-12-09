@@ -1,0 +1,21 @@
+---
+description: Never edit applied Alembic migrations; always add a new revision
+globs: backend/alembic/**/*
+alwaysApply: true
+---
+
+# Alembic migrations
+
+- **Never edit** a migration revision that has already been applied to any database (check with `alembic current` / team state).
+- **Always create a new revision** for schema or data fixes, including corrections to earlier upgrades.
+- Unapplied revisions may be edited only if they have never been stamped/upgraded anywhere; prefer a new revision when unsure.
+- Do not change `down_revision` chains of applied migrations to rewrite history.
+- Autogenerate output must be reviewed by hand; never apply drops without explicit approval.
+
+```text
+# ❌ BAD — patch applied file
+# versions/7737018f014a_clean_permission_mapping.py  (already in alembic_version)
+
+# ✅ GOOD — new revision
+alembic revision -m "allow_attendance_task_modules"
+```

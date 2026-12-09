@@ -1,5 +1,4 @@
 from fastapi import FastAPI, APIRouter, HTTPException, Depends, UploadFile, File, Query
-from fastapi.security import OAuth2PasswordBearer
 import shutil
 
 from fastapi.responses import JSONResponse, FileResponse
@@ -29,6 +28,21 @@ from passlib.context import CryptContext
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
+from core.deps import (  # noqa: E402
+    ALGORITHM,
+    SECRET_KEY,
+    _user_has_module,
+    get_admin_user,
+    get_current_user,
+    get_session,
+    oauth2_scheme,
+    require_any_module,
+    require_module,
+    user_has_module,
+)
+from attendance.router import router as attendance_router  # noqa: E402
+from tasks.router import router as tasks_router  # noqa: E402
+
 def naive_dt(**kwargs):
     """SQLModel 0.0.22+ treats datetime as timezone-aware. This DB stores naive timestamps."""
     return Field(sa_type=DateTime(timezone=False), **kwargs)
@@ -39,10 +53,6 @@ if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL is required. Set it in backend/.env")
 engine = create_async_engine(DATABASE_URL, echo=False)
 async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
-async def get_session() -> AsyncSession:
-    async with async_session() as session:
-        yield session
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -311,11 +321,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Auth Configuration
-SECRET_KEY = os.environ.get("JWT_SECRET_KEY")
-if not SECRET_KEY:
-    raise RuntimeError("JWT_SECRET_KEY is required. Set it in backend/.env")
-ALGORITHM = "HS256"
+# Auth Configuration (SECRET_KEY / ALGORITHM / oauth2_scheme live in core.deps)
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7 # 7 days
 
 pwd_context = CryptContext(schemes=["bcrypt", "pbkdf2_sha256"], deprecated="auto")
@@ -765,109 +771,9 @@ class User(SQLModel, table=True):
     profile_image: Optional[str] = None
     created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/auth/login", auto_error=False)
-
-async def get_current_user(token: str = Depends(oauth2_scheme), session: AsyncSession = Depends(get_session)):
-    credentials_exception = HTTPException(
-        status_code=401,
-        detail="Could not validate credentials",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
-    if not token:
-        raise credentials_exception
-        
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        username: str = payload.get("sub")
-        if username is None:
-            raise credentials_exception
-    except JWTError:
-        raise credentials_exception
-    
-    statement = select(User).where(User.username == username)
-    result = await session.execute(statement)
-    user = result.scalar_one_or_none()
-    
-    if user is None:
-        raise credentials_exception
-    return user
-
-async def get_admin_user(current_user: User = Depends(get_current_user)):
-    if current_user.role != Role.ADMIN:
-        raise HTTPException(status_code=403, detail="Not enough permissions")
-    return current_user
-
-
-# Module ids match RoleManagement.js / App.js PageWrapper gates (not legacy DB ids
-# like finance-menu, sales-menu, projects-menu, quotations, loose-expenses, employees).
-# Guards use route decorator dependencies=[Depends(...)] so 403 runs before body validation.
-# dashboard          -> financial fields on GET /analytics/dashboard (endpoint: any logged-in)
-# projects           -> /projects* CUD+ledger/additional-work/discounts/purchases; billing page also projects
-# inquiries          -> /inquiries*
-# customer-payments  -> /customer-payments* CUD, /customers* CUD
-# vendors            -> /vendors* CUD, /vendor-contracts* CUD
-# vendor-payments    -> /vendor-payments* CUD
-# vendors-menu       -> /loose-expenses* (Agency group id; also RoleManagement module)
-# staff-menu         -> staff employee pages; shares /staff*+/staff-transactions* with partner-menu
-# partner-menu       -> partner pages + /partner-shares*; shares staff APIs with staff-menu
-# personal-loans     -> /personal-loans*, /loan-repayments*
-# general-expenses   -> /general-expenses*
-# service-expenses   -> /service-expenses*
-# reports            -> on shared read GETs only (not writes)
-# user-management    -> GET /staff lookup only; /users* = get_admin_user
-# Shared GET /projects: projects|vendor-payments|customer-payments|vendors-menu|staff-menu|partner-menu|reports
-# Shared GET /vendors: vendors|vendor-payments|projects|reports
-# Shared GET /customers: customer-payments|inquiries
-# Shared GET /staff: staff-menu|partner-menu|user-management
-# import             -> IMPORT_ENTITY_MODULES in-handler; ADMIN always
-# Explicit any logged-in: /auth/me, GET /permissions, GET /analytics/dashboard, POST /upload, GET /search
-# Admin-only: /users*, masters CUD, /permissions/sync, /admin/*, delete person-master
-# Public: POST /auth/login, POST /auth/setup-admin, GET /ping
-async def _user_has_module(session: AsyncSession, user: User, module_id: str) -> bool:
-    if user.role == Role.ADMIN:
-        return True
-    role_value = user.role.value if isinstance(user.role, Role) else str(user.role)
-    # PermissionMapping may contain duplicate rows from legacy syncs; never use scalar_one*.
-    statement = (
-        select(PermissionMapping.id)
-        .where(
-            PermissionMapping.role == role_value,
-            PermissionMapping.module_id == module_id,
-            PermissionMapping.is_enabled == True,
-        )
-        .limit(1)
-    )
-    result = await session.execute(statement)
-    return result.scalar_one_or_none() is not None
-
-
-def require_module(module_id: str):
-    async def _require_module(
-        current_user: User = Depends(get_current_user),
-        session: AsyncSession = Depends(get_session),
-    ) -> User:
-        if await _user_has_module(session, current_user, module_id):
-            return current_user
-        raise HTTPException(status_code=403, detail="Not enough permissions")
-
-    return _require_module
-
-
-def require_any_module(*module_ids: str):
-    async def _require_any_module(
-        current_user: User = Depends(get_current_user),
-        session: AsyncSession = Depends(get_session),
-    ) -> User:
-        if current_user.role == Role.ADMIN:
-            return current_user
-        for module_id in module_ids:
-            if await _user_has_module(session, current_user, module_id):
-                return current_user
-        raise HTTPException(status_code=403, detail="Not enough permissions")
-
-    return _require_any_module
-
-
+# Module ids match RoleManagement.js / App.js PageWrapper gates.
+# Guards: require_module / require_any_module from core.deps (route dependencies=[]).
+# attendance / attendance-admin / tasks / tasks-admin -> feature routers under those prefixes.
 IMPORT_ENTITY_MODULES = {
     "vendors": ("vendors",),
     "expenses": ("general-expenses",),
@@ -3208,17 +3114,48 @@ async def get_permissions(session: AsyncSession = Depends(get_session), current_
 
 @api_router.post("/permissions/sync")
 async def sync_permissions(permissions: List[dict], session: AsyncSession = Depends(get_session), admin_user: User = Depends(get_admin_user)):
-    # Simple strategy: clear and re-insert
-    await session.execute(text("DELETE FROM permissionmapping"))
+    # Upsert on (role, module_id) — unique constraint uq_permissionmapping_role_module.
+    # Never wipe-and-reinsert (duplicates / constraint violations).
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    if not permissions:
+        raise HTTPException(status_code=400, detail="Permission payload is empty")
+
+    # Reject wiping every module for every non-admin role in the payload.
+    non_admin_any_enabled: dict[str, bool] = {}
     for p in permissions:
-        mapping = PermissionMapping(
-            role=p['role'],
-            module_id=p['module_id'],
-            is_enabled=p['is_enabled']
+        role = p.get("role")
+        if not role or role == "ADMIN":
+            continue
+        non_admin_any_enabled.setdefault(role, False)
+        if p.get("is_enabled"):
+            non_admin_any_enabled[role] = True
+    if non_admin_any_enabled and not any(non_admin_any_enabled.values()):
+        raise HTTPException(
+            status_code=400,
+            detail="Refusing to disable every module for every non-admin role",
         )
-        session.add(mapping)
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    for p in permissions:
+        stmt = (
+            pg_insert(PermissionMapping)
+            .values(
+                id=str(uuid.uuid4()),
+                role=p["role"],
+                module_id=p["module_id"],
+                is_enabled=bool(p["is_enabled"]),
+                created_at=now,
+            )
+            .on_conflict_do_update(
+                constraint="uq_permissionmapping_role_module",
+                set_={"is_enabled": bool(p["is_enabled"])},
+            )
+        )
+        await session.execute(stmt)
     await session.commit()
     return {"message": "Permissions synced successfully"}
+
 
 @api_router.get("/ping")
 async def ping():
@@ -3868,6 +3805,9 @@ async def restart_server():
     # Force process exit. IIS will restart it automatically.
     import os
     os._exit(0)
+
+api_router.include_router(attendance_router)
+api_router.include_router(tasks_router)
 
 app.include_router(api_router, prefix="/api")
 app.include_router(api_router, prefix="")

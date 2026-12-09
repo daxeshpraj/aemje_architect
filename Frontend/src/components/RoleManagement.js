@@ -20,15 +20,20 @@ import {
   ReceiptText,
   ShieldCheck,
   HandCoins,
-  Wallet
+  Wallet,
+  Clock,
+  ListTodo
 } from 'lucide-react';
 import { toast } from 'sonner';
 
-const API = `/api`;
+const BACKEND_URL = process.env.REACT_APP_BACKEND_URL || '';
+const API = `${BACKEND_URL}/api`;
 
 const RoleManagement = () => {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [loadError, setLoadError] = useState(null);
+  const [loaded, setLoaded] = useState(false);
   
   const roles = [
     { id: 'ADMIN', name: 'Administrator', description: 'Full access to all modules and settings' },
@@ -46,6 +51,10 @@ const RoleManagement = () => {
     { id: 'vendors-menu', label: 'Loose Agency Expenses', icon: ReceiptText },
     { id: 'staff-menu', label: 'Staff Accounts & Salary', icon: UserCheck },
     { id: 'partner-menu', label: 'Partner Accounts', icon: ShieldCheck },
+    { id: 'attendance', label: 'Attendance (My Attendance)', icon: Clock },
+    { id: 'attendance-admin', label: 'Attendance Admin (Approvals / Reports / Live / Settings)', icon: Clock },
+    { id: 'tasks', label: 'Tasks (My / Reviews)', icon: ListTodo },
+    { id: 'tasks-admin', label: 'Tasks Admin', icon: ListTodo },
     { id: 'personal-loans', label: 'Personal Loans & Help', icon: HandCoins },
     { id: 'general-expenses', label: 'Office Expenses', icon: Wallet },
     { id: 'service-expenses', label: 'Turnkey Expenses', icon: ReceiptText },
@@ -55,6 +64,8 @@ const RoleManagement = () => {
     { id: 'master-settings', label: 'Master Settings', icon: Settings2 },
     { id: 'database-backup', label: 'Database Backup', icon: Settings2 }
   ];
+
+  const knownRoles = new Set(roles.map((r) => r.id));
 
   const [permissions, setPermissions] = useState({
     ADMIN: modules.map(m => m.id),
@@ -69,17 +80,23 @@ const RoleManagement = () => {
   const fetchPermissions = async () => {
     try {
       setLoading(true);
+      setLoadError(null);
+      setLoaded(false);
       const response = await axios.get(`${API}/permissions`);
-      if (response.data.length > 0) {
-        const newPerms = { ADMIN: modules.map(m => m.id), STAFF: [], USER: [] };
-        response.data.forEach(p => {
-          if (p.is_enabled) {
-            newPerms[p.role].push(p.module_id);
-          }
-        });
-        setPermissions(newPerms);
-      }
+      const rows = Array.isArray(response.data) ? response.data : [];
+      const newPerms = { ADMIN: modules.map(m => m.id), STAFF: [], USER: [] };
+      rows.forEach((p) => {
+        // Ignore roles not managed on this page (e.g. legacy OWNER rows).
+        if (!p?.is_enabled || !knownRoles.has(p.role) || p.role === 'ADMIN') return;
+        if (!newPerms[p.role].includes(p.module_id)) {
+          newPerms[p.role].push(p.module_id);
+        }
+      });
+      setPermissions(newPerms);
+      setLoaded(true);
     } catch (error) {
+      setLoaded(false);
+      setLoadError(error?.response?.data?.detail || error?.message || "Failed to load permissions");
       toast.error("Failed to load permissions");
     } finally {
       setLoading(false);
@@ -87,6 +104,7 @@ const RoleManagement = () => {
   };
 
   const togglePermission = (roleId, moduleId) => {
+    if (!loaded || loadError) return;
     if (roleId === 'ADMIN') {
        toast.info("Administrator permissions are fixed");
        return;
@@ -103,6 +121,10 @@ const RoleManagement = () => {
   };
 
   const handleSave = async () => {
+    if (!loaded || loadError) {
+      toast.error("Cannot save until permissions load successfully");
+      return;
+    }
     setSaving(true);
     try {
       const payload = [];
@@ -118,7 +140,8 @@ const RoleManagement = () => {
       await axios.post(`${API}/permissions/sync`, payload);
       toast.success("Permissions saved to database");
     } catch (error) {
-      toast.error("Failed to save permissions");
+      const detail = error?.response?.data?.detail;
+      toast.error(typeof detail === "string" ? detail : "Failed to save permissions");
     } finally {
       setSaving(false);
     }
@@ -129,6 +152,24 @@ const RoleManagement = () => {
       <div className="py-20 text-center">
         <Loader2 className="w-10 h-10 animate-spin mx-auto text-slate-300" />
         <p className="mt-4 text-gray-500">Loading permission system...</p>
+      </div>
+    );
+  }
+
+  if (loadError || !loaded) {
+    return (
+      <div className="py-20 text-center space-y-4">
+        <AlertCircle className="w-10 h-10 mx-auto text-red-500" />
+        <p className="text-gray-900 dark:text-white font-semibold">Could not load permissions</p>
+        <p className="text-sm text-gray-500 dark:text-gray-400 max-w-md mx-auto">
+          {typeof loadError === "string" ? loadError : "Request failed. Save is disabled so empty defaults are not written."}
+        </p>
+        <button
+          onClick={fetchPermissions}
+          className="inline-flex items-center gap-2 bg-slate-900 hover:bg-slate-950 text-white px-5 py-2.5 rounded-xl font-semibold"
+        >
+          Retry
+        </button>
       </div>
     );
   }
@@ -145,8 +186,8 @@ const RoleManagement = () => {
         </div>
         <button
           onClick={handleSave}
-          disabled={saving}
-          className="flex items-center space-x-2 bg-slate-900 hover:bg-slate-950 text-white px-6 py-3 rounded-xl shadow-lg shadow-slate-700/20 transition-all active:scale-95 disabled:opacity-50 font-semibold"
+          disabled={saving || !loaded || !!loadError}
+          className="flex items-center space-x-2 bg-slate-900 hover:bg-slate-950 text-white px-6 py-3 rounded-xl shadow-lg shadow-slate-700/20 transition-all active:scale-95 disabled:opacity-50 disabled:pointer-events-none font-semibold"
         >
           {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
           <span>Save Changes</span>
