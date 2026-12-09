@@ -111,18 +111,29 @@ def main() -> int:
             raise SystemExit(f"GET policy failed HTTP {r.status_code}")
         policy_before = r.json()
 
+        half_sat_hours = {
+            "MON": 8,
+            "TUE": 8,
+            "WED": 8,
+            "THU": 8,
+            "FRI": 8,
+            "SAT": 4,
+            "SUN": 0,
+        }
+        mon_fri_hours = {**half_sat_hours, "SAT": 0}
         r = requests.put(
             f"{BASE}/api/attendance/policy",
             headers=admin_h,
             json={
-                "working_days": ["MON", "TUE", "WED", "THU", "FRI"],
+                "day_hours": mon_fri_hours,
+                "saturday_off_weeks": [],
                 "direct_wfh": False,
                 "require_selfie": True,
                 "geofence_m": GEOFENCE_M,
             },
             timeout=30,
         )
-        record("admin set Mon-Fri + direct_wfh=false", "200", str(r.status_code), r.status_code == 200)
+        record("admin set Mon-Fri day_hours + direct_wfh=false", "200", str(r.status_code), r.status_code == 200)
 
         r = requests.get(f"{BASE}/api/attendance/leave-types", headers=admin_h, timeout=30)
         if r.status_code != 200 or not r.json():
@@ -218,6 +229,117 @@ def main() -> int:
             leave_ids.append(r.json()["id"])
             days_got = r.json().get("days")
         record("leave days == 4", "4", str(days_got), float(days_got or -1) == 4.0)
+
+        # Cancel Mon–Fri pending so fractional / Saturday tests can run
+        if leave_ids:
+            cid = leave_ids[-1]
+            requests.delete(f"{BASE}/api/attendance/leaves/{cid}", headers=staff_h, timeout=30)
+            leave_ids.remove(cid)
+
+        # Mon–Sat half Saturday: week with Wed holiday → 4.5 (5.5 − 1)
+        r = requests.put(
+            f"{BASE}/api/attendance/policy",
+            headers=admin_h,
+            json={"day_hours": half_sat_hours, "saturday_off_weeks": []},
+            timeout=30,
+        )
+        record("admin set half-Saturday hours", "200", str(r.status_code), r.status_code == 200)
+        sat = week_start + timedelta(days=5)
+        r = requests.post(
+            f"{BASE}/api/attendance/leaves",
+            headers=staff_h,
+            json={
+                "leave_type_id": leave_type_id,
+                "start_date": week_start.isoformat(),
+                "end_date": sat.isoformat(),
+                "reason": "__test_mon_sat__",
+            },
+            timeout=30,
+        )
+        record("apply Mon-Sat leave", "200", str(r.status_code), r.status_code == 200)
+        if r.status_code == 200:
+            leave_ids.append(r.json()["id"])
+            mon_sat_days = float(r.json().get("days") or -1)
+            record(
+                "Mon-Sat leave days == 4.5 (excl Wed holiday)",
+                "4.5",
+                str(mon_sat_days),
+                mon_sat_days == 4.5,
+            )
+            requests.delete(f"{BASE}/api/attendance/leaves/{leave_ids[-1]}", headers=staff_h, timeout=30)
+            leave_ids.pop()
+
+        # half_day on Saturday rejected
+        r = requests.post(
+            f"{BASE}/api/attendance/leaves",
+            headers=staff_h,
+            json={
+                "leave_type_id": leave_type_id,
+                "start_date": sat.isoformat(),
+                "end_date": sat.isoformat(),
+                "half_day": True,
+                "reason": "__test_half_sat__",
+            },
+            timeout=30,
+        )
+        record("half-day on Saturday refused", "400", str(r.status_code), r.status_code == 400)
+
+        # 2nd Saturday off → that Saturday counts 0
+        second_sat = date(week_start.year, week_start.month, 8)
+        while second_sat.weekday() != 5:
+            second_sat += timedelta(days=1)
+            if second_sat.month != week_start.month:
+                break
+        r = requests.put(
+            f"{BASE}/api/attendance/policy",
+            headers=admin_h,
+            json={"day_hours": half_sat_hours, "saturday_off_weeks": [2]},
+            timeout=30,
+        )
+        record("admin set saturday_off_weeks=[2]", "200", str(r.status_code), r.status_code == 200)
+        fri_before = second_sat - timedelta(days=1)
+        r = requests.post(
+            f"{BASE}/api/attendance/leaves",
+            headers=staff_h,
+            json={
+                "leave_type_id": leave_type_id,
+                "start_date": fri_before.isoformat(),
+                "end_date": second_sat.isoformat(),
+                "reason": "__test_off_sat__",
+            },
+            timeout=30,
+        )
+        record("leave spanning 2nd-Sat-off", "200", str(r.status_code), r.status_code == 200)
+        if r.status_code == 200:
+            leave_ids.append(r.json()["id"])
+            off_days = float(r.json().get("days") or -1)
+            record("2nd Sat off → days == 1 (Fri only)", "1", str(off_days), off_days == 1.0)
+            requests.delete(f"{BASE}/api/attendance/leaves/{leave_ids[-1]}", headers=staff_h, timeout=30)
+            leave_ids.pop()
+
+        # Restore Mon-Fri and re-apply leave for overlap / cancel flow
+        r = requests.put(
+            f"{BASE}/api/attendance/policy",
+            headers=admin_h,
+            json={"day_hours": mon_fri_hours, "saturday_off_weeks": []},
+            timeout=30,
+        )
+        record("restore Mon-Fri for remaining tests", "200", str(r.status_code), r.status_code == 200)
+
+        r = requests.post(
+            f"{BASE}/api/attendance/leaves",
+            headers=staff_h,
+            json={
+                "leave_type_id": leave_type_id,
+                "start_date": week_start.isoformat(),
+                "end_date": week_end.isoformat(),
+                "reason": "__test_leave_range__",
+            },
+            timeout=30,
+        )
+        record("re-apply Mon-Fri leave for overlap", "200", str(r.status_code), r.status_code == 200)
+        if r.status_code == 200:
+            leave_ids.append(r.json()["id"])
 
         # Overlap refused
         r = requests.post(
@@ -775,6 +897,8 @@ def main() -> int:
                     "checkout_approval",
                     "working_days",
                     "std_hours",
+                    "day_hours",
+                    "saturday_off_weeks",
                     "grace_min",
                     "annual_leave_quota",
                     "leave_credit",
@@ -782,6 +906,7 @@ def main() -> int:
                     "auto_leave",
                     "direct_wfh",
                 )
+                if k in policy_before
             }
             rr = requests.put(
                 f"{BASE}/api/attendance/policy",

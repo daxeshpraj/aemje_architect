@@ -27,7 +27,9 @@ from attendance.service import (
     compute_punctuality,
     count_leave_days,
     count_leave_days_by_year,
+    derive_working_days_and_std,
     effective_geofence_m,
+    hours_for_date,
     haversine_m,
 )
 from attendance.schemas import (
@@ -137,9 +139,7 @@ async def _compute_leave_days(
         raise HTTPException(status_code=400, detail="half_day requires start_date == end_date")
     holidays = await _holiday_dates_in_range(session, start, end)
     try:
-        days = count_leave_days(
-            start, end, policy.working_days or [], holidays, half_day=half_day
-        )
+        days = count_leave_days(start, end, policy, holidays, half_day=half_day)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     if days <= 0:
@@ -239,7 +239,7 @@ async def _apply_leave_approval_to_balance(
         by_year = count_leave_days_by_year(
             leave.start_date,
             leave.end_date,
-            policy.working_days or [],
+            policy,
             holidays,
             half_day=bool(leave.half_day),
         )
@@ -319,6 +319,11 @@ async def update_policy(
     data = body.model_dump(exclude_unset=True)
     for key, value in data.items():
         setattr(policy, key, value)
+    # Keep legacy working_days / std_hours in sync when day_hours is updated.
+    if "day_hours" in data and data["day_hours"] is not None:
+        working, std = derive_working_days_and_std(data["day_hours"])
+        policy.working_days = working
+        policy.std_hours = std
     _touch(policy)
     session.add(policy)
     await session.commit()
@@ -714,8 +719,10 @@ async def check_out(
     row.check_out_lng = body.longitude
     row.check_out_selfie = body.selfie_url
     row.worked_hours = round(worked_minutes / 60.0, 4)
+    day_holidays = await _holiday_dates_in_range(session, day, day)
+    expected_hours = hours_for_date(policy, day, holiday_dates=day_holidays)
     row.punctuality = compute_punctuality(
-        worked_minutes, policy.std_hours, policy.grace_min
+        worked_minutes, expected_hours, policy.grace_min
     )
     row.status = AttendanceDayStatus.PRESENT
     if policy.checkout_approval:

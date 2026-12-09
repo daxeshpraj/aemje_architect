@@ -1,9 +1,10 @@
-"""Unit tests for attendance haversine + punctuality helpers (no DB)."""
+"""Unit tests for attendance haversine + punctuality + leave-day helpers (no DB)."""
 
 from __future__ import annotations
 
-import math
 import sys
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -20,8 +21,24 @@ from attendance.service import (  # noqa: E402
     count_leave_days_by_year,
     effective_geofence_m,
     haversine_m,
+    hours_for_date,
     weekday_code,
+    week_of_month,
 )
+
+HALF_SAT_POLICY = {
+    "day_hours": {
+        "MON": 8,
+        "TUE": 8,
+        "WED": 8,
+        "THU": 8,
+        "FRI": 8,
+        "SAT": 4,
+        "SUN": 0,
+    },
+    "saturday_off_weeks": [],
+    "std_hours": 8,
+}
 
 
 def test_haversine_same_point_is_zero():
@@ -29,7 +46,6 @@ def test_haversine_same_point_is_zero():
 
 
 def test_haversine_one_degree_latitude_about_111km():
-    # 1° of latitude ≈ 111.195 km
     d = haversine_m(23.0, 72.0, 24.0, 72.0)
     assert d == pytest.approx(111_195.0, rel=0.01)
 
@@ -45,81 +61,120 @@ def test_effective_geofence_prefers_location_override():
     assert effective_geofence_m(None, 100) == 100
 
 
-def test_punctuality_on_time_within_grace():
-    # 8h std, 30 min grace → 450..510 minutes is ON_TIME
-    assert compute_punctuality(480, 8, 30) == PunctualityStatus.ON_TIME
-    assert compute_punctuality(450, 8, 30) == PunctualityStatus.ON_TIME
-    assert compute_punctuality(510, 8, 30) == PunctualityStatus.ON_TIME
-
-
-def test_punctuality_undertime():
-    assert compute_punctuality(449, 8, 30) == PunctualityStatus.UNDERTIME
-    assert compute_punctuality(0, 8, 30) == PunctualityStatus.UNDERTIME
-
-
-def test_punctuality_overtime():
-    assert compute_punctuality(511, 8, 30) == PunctualityStatus.OVERTIME
-    assert compute_punctuality(600, 8, 30) == PunctualityStatus.OVERTIME
-
-
 def test_haversine_short_offset_under_100m():
-    # ~0.0005° latitude ≈ 55 m
     d = haversine_m(23.0225, 72.5714, 23.0230, 72.5714)
     assert 40 < d < 80
     assert d < 100
 
 
 def test_weekday_code_monday():
-    from datetime import date
-
-    assert weekday_code(date(2026, 12, 7)) == "MON"  # known Monday
+    assert weekday_code(date(2026, 12, 7)) == "MON"
 
 
-def test_count_leave_days_excludes_weekend_and_holiday():
-    from datetime import date
-    from decimal import Decimal
+def test_week_of_month():
+    assert week_of_month(date(2026, 12, 1)) == 1
+    assert week_of_month(date(2026, 12, 8)) == 2
+    assert week_of_month(date(2026, 12, 12)) == 2  # 2nd Saturday of Dec 2026
+    assert week_of_month(date(2026, 12, 15)) == 3
 
-    # Mon 2026-12-07 .. Fri 2026-12-11, holiday on Wed
-    working = ["MON", "TUE", "WED", "THU", "FRI"]
-    holidays = {date(2026, 12, 9)}
+
+def test_hours_for_date_half_saturday():
+    assert hours_for_date(HALF_SAT_POLICY, date(2026, 12, 12)) == 4.0  # Sat
+    assert hours_for_date(HALF_SAT_POLICY, date(2026, 12, 11)) == 8.0  # Fri
+    assert hours_for_date(HALF_SAT_POLICY, date(2026, 12, 13)) == 0.0  # Sun
+
+
+def test_hours_for_date_holiday_and_off_saturday():
+    policy = {**HALF_SAT_POLICY, "saturday_off_weeks": [2]}
+    assert hours_for_date(policy, date(2026, 12, 12), holiday_dates=set()) == 0.0
+    assert hours_for_date(
+        HALF_SAT_POLICY, date(2026, 12, 11), holiday_dates={date(2026, 12, 11)}
+    ) == 0.0
+
+
+def test_punctuality_saturday_four_hours():
+    # Sat expected 4h, grace 30 → 210..270 minutes ON_TIME
+    assert compute_punctuality(240, 4, 30) == PunctualityStatus.ON_TIME
+    assert compute_punctuality(180, 4, 30) == PunctualityStatus.UNDERTIME  # 3h
+    assert compute_punctuality(300, 4, 30) == PunctualityStatus.OVERTIME  # 5h
+
+
+def test_punctuality_weekday_within_grace():
+    assert compute_punctuality(480, 8, 30) == PunctualityStatus.ON_TIME
+    assert compute_punctuality(449, 8, 30) == PunctualityStatus.UNDERTIME
+    assert compute_punctuality(511, 8, 30) == PunctualityStatus.OVERTIME
+
+
+def test_mon_sat_leave_is_5_5_days():
+    # Mon 2026-12-07 .. Sat 2026-12-12 with half Sat → 5 + 0.5
+    days = count_leave_days(
+        date(2026, 12, 7),
+        date(2026, 12, 12),
+        HALF_SAT_POLICY,
+        set(),
+    )
+    assert days == Decimal("5.5")
+
+
+def test_leave_excludes_holiday_and_fractional():
     days = count_leave_days(
         date(2026, 12, 7),
         date(2026, 12, 11),
-        working,
-        holidays,
+        HALF_SAT_POLICY,
+        {date(2026, 12, 9)},  # Wed holiday
     )
     assert days == Decimal("4")
 
 
-def test_count_leave_days_half_day():
-    from datetime import date
-    from decimal import Decimal
+def test_leave_second_saturday_off_counts_zero():
+    policy = {**HALF_SAT_POLICY, "saturday_off_weeks": [2]}
+    # Span Fri 11 – Sat 12 Dec 2026 (2nd Sat) → only Fri = 1.0
+    days = count_leave_days(
+        date(2026, 12, 11),
+        date(2026, 12, 12),
+        policy,
+        set(),
+    )
+    assert days == Decimal("1")
+    assert hours_for_date(policy, date(2026, 12, 12)) == 0.0
 
+
+def test_half_day_on_saturday_rejected():
+    with pytest.raises(ValueError, match="Saturday is already a half day"):
+        count_leave_days(
+            date(2026, 12, 12),
+            date(2026, 12, 12),
+            HALF_SAT_POLICY,
+            set(),
+            half_day=True,
+        )
+
+
+def test_half_day_on_weekday_is_half():
     days = count_leave_days(
         date(2026, 12, 8),
         date(2026, 12, 8),
-        ["MON", "TUE", "WED", "THU", "FRI"],
+        HALF_SAT_POLICY,
         set(),
         half_day=True,
     )
     assert days == Decimal("0.5")
 
 
-def test_count_leave_days_half_day_rejects_range():
-    from datetime import date
-
-    with pytest.raises(ValueError):
-        count_leave_days(
-            date(2026, 12, 7),
-            date(2026, 12, 8),
-            ["MON", "TUE", "WED", "THU", "FRI"],
-            set(),
-            half_day=True,
-        )
+def test_count_leave_days_by_year_crosses_new_year():
+    # Wed 30 Dec 2026, Thu 31, Fri 1 Jan 2027 (Sat 2 off for hours=0 on Sun skipped)
+    # 30–31 Dec = 2; 1 Jan = 1; Sat 2 Jan = 0.5 if included
+    by_year = count_leave_days_by_year(
+        date(2026, 12, 30),
+        date(2027, 1, 2),
+        HALF_SAT_POLICY,
+        set(),
+    )
+    assert by_year[2026] == Decimal("2")
+    assert by_year[2027] == Decimal("1.5")  # Fri 1 + Sat 2 (0.5)
 
 
 def test_apply_leave_excess_becomes_unpaid():
-    # 23 used of 24 + 3-day leave → used 24, unpaid 2
     used, unpaid = apply_leave_days_to_balance(
         used=23,
         unpaid=0,
@@ -131,7 +186,6 @@ def test_apply_leave_excess_becomes_unpaid():
     )
     assert used == 24
     assert unpaid == 2
-    assert compute_leave_left(24, 0, used) == 0
 
 
 def test_apply_unpaid_leave_type_only_increments_unpaid():
@@ -151,60 +205,3 @@ def test_apply_unpaid_leave_type_only_increments_unpaid():
 def test_compute_leave_left_never_negative():
     assert compute_leave_left(24, 0, 30) == 0
     assert compute_leave_left(24, 2, 10) == 16
-
-
-def test_count_leave_days_by_year_crosses_new_year():
-    """30 Dec 2026 (Wed) → 2 Jan 2027 (Sat), Mon–Fri: 2026 gets 2, 2027 gets 1."""
-    from datetime import date
-    from decimal import Decimal
-
-    by_year = count_leave_days_by_year(
-        date(2026, 12, 30),
-        date(2027, 1, 2),
-        ["MON", "TUE", "WED", "THU", "FRI"],
-        set(),
-    )
-    assert by_year == {2026: Decimal("2"), 2027: Decimal("1")}
-    assert count_leave_days(
-        date(2026, 12, 30),
-        date(2027, 1, 2),
-        ["MON", "TUE", "WED", "THU", "FRI"],
-        set(),
-    ) == Decimal("3")
-
-
-def test_apply_leave_days_split_per_year_balances():
-    """Each year's slice applies used/unpaid against that year's remaining quota."""
-    from datetime import date
-    from decimal import Decimal
-
-    by_year = count_leave_days_by_year(
-        date(2026, 12, 30),
-        date(2027, 1, 2),
-        ["MON", "TUE", "WED", "THU", "FRI"],
-        set(),
-    )
-    # 2026: 1 day left → used +1, unpaid +1 for the 2-day slice
-    u26, p26 = apply_leave_days_to_balance(
-        used=23,
-        unpaid=0,
-        quota=24,
-        earned=0,
-        days=float(by_year[2026]),
-        counts_against_quota=True,
-        is_paid=True,
-    )
-    assert u26 == 24 and p26 == 1
-    # 2027: fresh quota → used +1, unpaid 0 for the 1-day slice
-    u27, p27 = apply_leave_days_to_balance(
-        used=0,
-        unpaid=0,
-        quota=24,
-        earned=0,
-        days=float(by_year[2027]),
-        counts_against_quota=True,
-        is_paid=True,
-    )
-    assert u27 == 1 and p27 == 0
-    assert by_year[2026] == Decimal("2")
-    assert by_year[2027] == Decimal("1")

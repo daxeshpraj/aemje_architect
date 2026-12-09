@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 from decimal import Decimal
-from typing import Dict, Iterable, Set
+from typing import Any, Dict, Iterable, Mapping, Optional, Set
 
 from attendance.geo import effective_geofence_m, haversine_m
 from attendance.models import PunctualityStatus
@@ -14,6 +14,9 @@ __all__ = [
     "effective_geofence_m",
     "compute_punctuality",
     "weekday_code",
+    "week_of_month",
+    "hours_for_date",
+    "derive_working_days_and_std",
     "count_leave_days",
     "count_leave_days_by_year",
     "apply_leave_days_to_balance",
@@ -22,19 +25,29 @@ __all__ = [
 
 _DOW = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
 
+_DEFAULT_DAY_HOURS = {
+    "MON": 8.0,
+    "TUE": 8.0,
+    "WED": 8.0,
+    "THU": 8.0,
+    "FRI": 8.0,
+    "SAT": 4.0,
+    "SUN": 0.0,
+}
+
 
 def compute_punctuality(
     worked_minutes: float,
-    std_hours: float,
+    expected_hours: float,
     grace_min: int,
 ) -> PunctualityStatus:
-    """Compare worked minutes to standard hours ± grace.
+    """Compare worked minutes to expected hours for that day ± grace.
 
     UNDERTIME if short by more than grace_min,
     OVERTIME if long by more than grace_min,
     otherwise ON_TIME.
     """
-    expected = float(std_hours) * 60.0
+    expected = float(expected_hours) * 60.0
     grace = float(grace_min)
     if worked_minutes < expected - grace:
         return PunctualityStatus.UNDERTIME
@@ -48,58 +61,127 @@ def weekday_code(day: date) -> str:
     return _DOW[day.weekday()]
 
 
+def week_of_month(day: date) -> int:
+    """1–5 week-of-month by day-of-month: 1–7=1st, 8–14=2nd, …"""
+    return (day.day - 1) // 7 + 1
+
+
+def _policy_day_hours(policy: Any) -> Dict[str, float]:
+    raw = getattr(policy, "day_hours", None)
+    if isinstance(raw, Mapping):
+        return {str(k).upper(): float(v or 0) for k, v in raw.items()}
+    if isinstance(policy, Mapping) and "day_hours" in policy:
+        return {str(k).upper(): float(v or 0) for k, v in (policy["day_hours"] or {}).items()}
+    # Legacy fallback: working_days + std_hours
+    std = float(getattr(policy, "std_hours", None) or (policy.get("std_hours") if isinstance(policy, Mapping) else 8) or 8)
+    working = getattr(policy, "working_days", None)
+    if working is None and isinstance(policy, Mapping):
+        working = policy.get("working_days")
+    working = [str(d).upper() for d in (working or [])]
+    hours = {d: 0.0 for d in _DOW}
+    for d in working:
+        if d in hours:
+            hours[d] = std
+    return hours
+
+
+def _policy_saturday_off_weeks(policy: Any) -> Set[int]:
+    raw = getattr(policy, "saturday_off_weeks", None)
+    if raw is None and isinstance(policy, Mapping):
+        raw = policy.get("saturday_off_weeks")
+    out: Set[int] = set()
+    for w in raw or []:
+        try:
+            n = int(w)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= n <= 5:
+            out.add(n)
+    return out
+
+
+def derive_working_days_and_std(day_hours: Mapping[str, Any]) -> tuple[list[str], float]:
+    """working_days = days with hours > 0; std_hours = max hours (fallback 8)."""
+    hours = {str(k).upper(): float(v or 0) for k, v in (day_hours or {}).items()}
+    working = [d for d in _DOW if hours.get(d, 0) > 0]
+    std = max((hours.get(d, 0.0) for d in _DOW), default=0.0) or 8.0
+    return working, float(std)
+
+
+def hours_for_date(
+    policy: Any,
+    day: date,
+    *,
+    holiday_dates: Optional[Set[date]] = None,
+) -> float:
+    """Scheduled work hours for a calendar date.
+
+    0 on holidays; 0 on a Saturday whose week-of-month is in saturday_off_weeks;
+    else day_hours[weekday].
+    """
+    if holiday_dates and day in holiday_dates:
+        return 0.0
+    code = weekday_code(day)
+    if code == "SAT":
+        off = _policy_saturday_off_weeks(policy)
+        if week_of_month(day) in off:
+            return 0.0
+    hours = _policy_day_hours(policy)
+    return float(hours.get(code, 0.0) or 0.0)
+
+
 def count_leave_days_by_year(
     start: date,
     end: date,
-    working_days: Iterable[str],
+    policy: Any,
     holiday_dates: Set[date],
     half_day: bool = False,
 ) -> Dict[int, Decimal]:
-    """Chargeable leave days grouped by calendar year of each working day.
+    """Fractional leave days by year: hours_for_date / std_hours per date.
 
-    Cross-year ranges (e.g. 30 Dec → 2 Jan) split used/unpaid across year balances.
-    half_day requires start == end and yields {year: 0.5} when that day is chargeable.
+    half_day on a full-day (hours == std_hours) → 0.5.
+    half_day on a Saturday (already shorter than std) is rejected.
     """
     if end < start:
         raise ValueError("end_date must be on or after start_date")
     if half_day and start != end:
         raise ValueError("half_day requires start_date == end_date")
 
-    allowed = {str(d).upper() for d in working_days}
+    _, std_hours = derive_working_days_and_std(_policy_day_hours(policy))
+    if std_hours <= 0:
+        std_hours = 8.0
+
+    if half_day:
+        hrs = hours_for_date(policy, start, holiday_dates=holiday_dates)
+        if hrs <= 0:
+            return {}
+        if weekday_code(start) == "SAT":
+            raise ValueError("Saturday is already a half day")
+        return {start.year: Decimal("0.5")}
+
     by_year: Dict[int, Decimal] = {}
     cursor = start
     while cursor <= end:
-        if weekday_code(cursor) in allowed and cursor not in holiday_dates:
-            by_year[cursor.year] = by_year.get(cursor.year, Decimal("0")) + Decimal("1")
+        hrs = hours_for_date(policy, cursor, holiday_dates=holiday_dates)
+        if hrs > 0:
+            frac = Decimal(str(hrs)) / Decimal(str(std_hours))
+            by_year[cursor.year] = by_year.get(cursor.year, Decimal("0")) + frac
         cursor += timedelta(days=1)
-
-    if half_day:
-        if not by_year:
-            return {}
-        # Single-day half leave: replace the 1.0 with 0.5 for that year.
-        year = start.year
-        return {year: Decimal("0.5")}
     return by_year
 
 
 def count_leave_days(
     start: date,
     end: date,
-    working_days: Iterable[str],
+    policy: Any,
     holiday_dates: Set[date],
     half_day: bool = False,
 ) -> Decimal:
-    """Count chargeable leave days in [start, end].
-
-    Excludes weekdays not in policy.working_days and any date in holiday_dates.
-    half_day requires start == end and yields 0.5 when that day is otherwise chargeable,
-    else 0.
-    """
+    """Total fractional leave days in [start, end]."""
     by_year = count_leave_days_by_year(
-        start, end, working_days, holiday_dates, half_day=half_day
+        start, end, policy, holiday_dates, half_day=half_day
     )
-    total = sum(by_year.values(), Decimal("0"))
-    return total
+    return sum(by_year.values(), Decimal("0"))
 
 
 def compute_leave_left(quota: float, earned: float, used: float) -> float:

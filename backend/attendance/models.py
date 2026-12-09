@@ -103,6 +103,22 @@ class AttendancePolicy(SQLModel, table=True):
         sa_column=Column(JSON, nullable=False),
     )
     std_hours: float = Field(default=8.0)
+    day_hours: dict = Field(
+        default_factory=lambda: {
+            "MON": 8,
+            "TUE": 8,
+            "WED": 8,
+            "THU": 8,
+            "FRI": 8,
+            "SAT": 4,
+            "SUN": 0,
+        },
+        sa_column=Column(JSON, nullable=False),
+    )
+    saturday_off_weeks: List[int] = Field(
+        default_factory=list,
+        sa_column=Column(JSON, nullable=False),
+    )
     grace_min: int = Field(default=30)
     annual_leave_quota: int = Field(default=24)
     leave_credit: str = Field(default="YEARLY")

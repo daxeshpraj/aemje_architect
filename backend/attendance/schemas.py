@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date as DateOnly
 from datetime import datetime
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -19,6 +19,8 @@ class AttendancePolicyOut(BaseModel):
     checkout_approval: bool
     working_days: List[str]
     std_hours: float
+    day_hours: Dict[str, float]
+    saturday_off_weeks: List[int]
     grace_min: int
     annual_leave_quota: int
     leave_credit: str
@@ -36,6 +38,8 @@ class AttendancePolicyUpdate(BaseModel):
     checkout_approval: Optional[bool] = None
     working_days: Optional[List[str]] = None
     std_hours: Optional[float] = Field(default=None, gt=0)
+    day_hours: Optional[Dict[str, float]] = None
+    saturday_off_weeks: Optional[List[int]] = None
     grace_min: Optional[int] = Field(default=None, ge=0)
     annual_leave_quota: Optional[int] = Field(default=None, ge=0)
     leave_credit: Optional[str] = None
@@ -53,6 +57,34 @@ class AttendancePolicyUpdate(BaseModel):
         bad = [d for d in cleaned if d not in allowed]
         if bad:
             raise ValueError(f"Invalid working_days values: {bad}")
+        return cleaned
+
+    @field_validator("day_hours")
+    @classmethod
+    def _validate_day_hours(cls, v: Optional[Dict[str, Any]]) -> Optional[Dict[str, float]]:
+        if v is None:
+            return v
+        allowed = {"MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"}
+        out: Dict[str, float] = {}
+        for key, val in v.items():
+            k = str(key).upper()
+            if k not in allowed:
+                raise ValueError(f"Invalid day_hours key: {key}")
+            hours = float(val)
+            if hours < 0 or hours > 24:
+                raise ValueError(f"day_hours[{k}] must be between 0 and 24")
+            out[k] = hours
+        return out
+
+    @field_validator("saturday_off_weeks")
+    @classmethod
+    def _validate_saturday_off_weeks(cls, v: Optional[List[int]]) -> Optional[List[int]]:
+        if v is None:
+            return v
+        cleaned = sorted({int(x) for x in v})
+        bad = [x for x in cleaned if x < 1 or x > 5]
+        if bad:
+            raise ValueError(f"saturday_off_weeks must be 1–5, got {bad}")
         return cleaned
 
 
