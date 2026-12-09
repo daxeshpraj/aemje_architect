@@ -11,6 +11,7 @@ alwaysApply: true
 - Unapplied revisions may be edited only if they have never been stamped/upgraded anywhere; prefer a new revision when unsure.
 - Do not change `down_revision` chains of applied migrations to rewrite history.
 - Autogenerate output must be reviewed by hand; never apply drops without explicit approval.
+- **Always show** the new revision (path + upgrade/downgrade summary or full file) and **wait for explicit OK** before running `alembic upgrade` / `downgrade` / `stamp`. Do not apply migrations in the same turn you create them unless the user already approved.
 
 ```text
 # ❌ BAD — patch applied file

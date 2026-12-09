@@ -17,7 +17,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import List, Optional
 
-from sqlalchemy import Column, Date, DateTime, JSON, Numeric, UniqueConstraint
+from sqlalchemy import Column, Date, DateTime, JSON, Numeric, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import ENUM as PG_ENUM
 from sqlmodel import Field, SQLModel
 
@@ -141,6 +141,10 @@ class AttendanceDay(SQLModel, table=True):
     check_out_selfie: Optional[str] = None
     worked_hours: Optional[float] = None
     office_location_id: Optional[str] = Field(default=None, foreign_key="officelocation.id")
+    checkout_approval_status: Optional[RequestStatus] = Field(
+        default=None,
+        sa_column=Column(attendancerequeststatus_enum, nullable=True),
+    )
     notes: Optional[str] = None
     created_at: datetime = naive_dt(default_factory=_utcnow_naive)
     updated_at: datetime = naive_dt(default_factory=_utcnow_naive)
@@ -172,6 +176,7 @@ class LeaveRequest(SQLModel, table=True):
     filed_by: Optional[str] = None
     decided_by: Optional[str] = None
     decided_at: Optional[datetime] = naive_dt(default=None)
+    decision_comment: Optional[str] = Field(default=None, sa_column=Column(Text, nullable=True))
     created_at: datetime = naive_dt(default_factory=_utcnow_naive)
     updated_at: datetime = naive_dt(default_factory=_utcnow_naive)
 
@@ -196,6 +201,7 @@ class WfhRequest(SQLModel, table=True):
     filed_by: Optional[str] = None
     decided_by: Optional[str] = None
     decided_at: Optional[datetime] = naive_dt(default=None)
+    decision_comment: Optional[str] = Field(default=None, sa_column=Column(Text, nullable=True))
     created_at: datetime = naive_dt(default_factory=_utcnow_naive)
     updated_at: datetime = naive_dt(default_factory=_utcnow_naive)
 
@@ -210,5 +216,6 @@ class LeaveBalance(SQLModel, table=True):
     year: int = Field(index=True)
     entitled: float = Field(default=0.0)
     used: float = Field(default=0.0)
+    unpaid: float = Field(default=0.0)
     created_at: datetime = naive_dt(default_factory=_utcnow_naive)
     updated_at: datetime = naive_dt(default_factory=_utcnow_naive)

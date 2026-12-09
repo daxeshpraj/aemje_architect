@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from datetime import date as DateOnly
-from typing import List, Optional
+from decimal import Decimal
+from typing import List, Optional, Set
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import extract, select
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from sqlalchemy import extract, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from attendance.models import (
@@ -12,26 +13,47 @@ from attendance.models import (
     AttendanceDayStatus,
     AttendancePolicy,
     Holiday,
+    LeaveBalance,
+    LeaveRequest,
     LeaveType,
     OfficeLocation,
+    RequestStatus,
+    WfhRequest,
     _utcnow_naive,
 )
-from attendance.service import compute_punctuality, effective_geofence_m, haversine_m
+from attendance.service import (
+    apply_leave_days_to_balance,
+    compute_leave_left,
+    compute_punctuality,
+    count_leave_days,
+    count_leave_days_by_year,
+    effective_geofence_m,
+    haversine_m,
+)
 from attendance.schemas import (
+    ApprovalDecision,
     AttendanceDayOut,
     AttendancePolicyOut,
     AttendancePolicyUpdate,
     CheckInRequest,
     CheckOutRequest,
+    CheckoutApprovalOut,
     HolidayCreate,
     HolidayOut,
     HolidayUpdate,
+    LeaveBalanceOut,
+    LeaveOnBehalfCreate,
+    LeaveRequestCreate,
+    LeaveRequestOut,
     LeaveTypeCreate,
     LeaveTypeOut,
     LeaveTypeUpdate,
     OfficeLocationCreate,
     OfficeLocationOut,
     OfficeLocationUpdate,
+    TodaySummaryOut,
+    WfhRequestCreate,
+    WfhRequestOut,
 )
 from core.deps import get_current_user, get_session, require_any_module, require_module
 from core.timeutil import today_ist
@@ -40,6 +62,7 @@ router = APIRouter(prefix="/attendance", tags=["attendance"])
 
 _admin = Depends(require_module("attendance-admin"))
 _attendance_user = Depends(require_any_module("attendance", "attendance-admin"))
+_employee = Depends(require_module("attendance"))
 
 
 def _touch(row) -> None:
@@ -48,6 +71,17 @@ def _touch(row) -> None:
 
 def _location_out(row: OfficeLocation) -> OfficeLocationOut:
     return OfficeLocationOut.model_validate(row)
+
+
+def _leave_out(row: LeaveRequest) -> LeaveRequestOut:
+    data = LeaveRequestOut.model_validate(row)
+    if row.days is not None:
+        data.days = float(row.days)
+    return data
+
+
+def _wfh_out(row: WfhRequest) -> WfhRequestOut:
+    return WfhRequestOut.model_validate(row)
 
 
 async def _get_policy(session: AsyncSession) -> AttendancePolicy:
@@ -77,6 +111,179 @@ def _day_out(row: AttendanceDay) -> AttendanceDayOut:
         data.worked_minutes = round(delta.total_seconds() / 60.0, 2)
     return data
 
+
+async def _holiday_dates_in_range(
+    session: AsyncSession, start: DateOnly, end: DateOnly
+) -> Set[DateOnly]:
+    result = await session.execute(
+        select(Holiday.holiday_date).where(
+            Holiday.holiday_date >= start,
+            Holiday.holiday_date <= end,
+        )
+    )
+    return set(result.scalars().all())
+
+
+async def _compute_leave_days(
+    session: AsyncSession,
+    policy: AttendancePolicy,
+    start: DateOnly,
+    end: DateOnly,
+    half_day: bool,
+) -> Decimal:
+    if end < start:
+        raise HTTPException(status_code=400, detail="end_date must be on or after start_date")
+    if half_day and start != end:
+        raise HTTPException(status_code=400, detail="half_day requires start_date == end_date")
+    holidays = await _holiday_dates_in_range(session, start, end)
+    try:
+        days = count_leave_days(
+            start, end, policy.working_days or [], holidays, half_day=half_day
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if days <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Leave range has no working days (weekly offs / holidays excluded)",
+        )
+    return days
+
+
+async def _leave_overlaps(
+    session: AsyncSession,
+    staff_id: str,
+    start: DateOnly,
+    end: DateOnly,
+    exclude_id: Optional[str] = None,
+) -> bool:
+    stmt = select(LeaveRequest.id).where(
+        LeaveRequest.staff_id == staff_id,
+        LeaveRequest.status.in_([RequestStatus.PENDING, RequestStatus.APPROVED]),
+        LeaveRequest.start_date <= end,
+        LeaveRequest.end_date >= start,
+    )
+    if exclude_id:
+        stmt = stmt.where(LeaveRequest.id != exclude_id)
+    result = await session.execute(stmt.limit(1))
+    return result.scalar_one_or_none() is not None
+
+
+async def _create_leave_request(
+    session: AsyncSession,
+    *,
+    staff_id: str,
+    body: LeaveRequestCreate,
+    filed_by: Optional[str],
+) -> LeaveRequest:
+    policy = await _get_policy(session)
+    leave_type = await session.get(LeaveType, body.leave_type_id)
+    if leave_type is None or not leave_type.is_active:
+        raise HTTPException(status_code=404, detail="Leave type not found or inactive")
+    days = await _compute_leave_days(
+        session, policy, body.start_date, body.end_date, body.half_day
+    )
+    if await _leave_overlaps(session, staff_id, body.start_date, body.end_date):
+        raise HTTPException(
+            status_code=400,
+            detail="Overlaps an existing PENDING or APPROVED leave request",
+        )
+    row = LeaveRequest(
+        staff_id=staff_id,
+        leave_type_id=body.leave_type_id,
+        start_date=body.start_date,
+        end_date=body.end_date,
+        half_day=body.half_day,
+        days=days,
+        reason=body.reason,
+        status=RequestStatus.PENDING,
+        filed_by=filed_by,
+    )
+    session.add(row)
+    await session.commit()
+    await session.refresh(row)
+    return row
+
+
+async def _get_or_create_balance(
+    session: AsyncSession, staff_id: str, year: int, policy: AttendancePolicy
+) -> LeaveBalance:
+    result = await session.execute(
+        select(LeaveBalance)
+        .where(LeaveBalance.staff_id == staff_id, LeaveBalance.year == year)
+        .limit(1)
+    )
+    bal = result.scalar_one_or_none()
+    if bal is not None:
+        return bal
+    bal = LeaveBalance(
+        staff_id=staff_id,
+        year=year,
+        entitled=float(policy.annual_leave_quota),
+        used=0.0,
+        unpaid=0.0,
+    )
+    session.add(bal)
+    await session.flush()
+    return bal
+
+
+async def _apply_leave_approval_to_balance(
+    session: AsyncSession, leave: LeaveRequest, policy: AttendancePolicy
+) -> None:
+    leave_type = await session.get(LeaveType, leave.leave_type_id)
+    if leave_type is None:
+        return
+    holidays = await _holiday_dates_in_range(session, leave.start_date, leave.end_date)
+    try:
+        by_year = count_leave_days_by_year(
+            leave.start_date,
+            leave.end_date,
+            policy.working_days or [],
+            holidays,
+            half_day=bool(leave.half_day),
+        )
+    except ValueError:
+        # Fall back to stored total on start year if range is invalid.
+        days = float(leave.days or 0)
+        if days <= 0:
+            return
+        by_year = {leave.start_date.year: days}
+
+    earned = 0.0  # no separate earned column yet
+    for year, year_days in sorted(by_year.items()):
+        days = float(year_days)
+        if days <= 0:
+            continue
+        bal = await _get_or_create_balance(session, leave.staff_id, year, policy)
+        new_used, new_unpaid = apply_leave_days_to_balance(
+            used=float(bal.used),
+            unpaid=float(getattr(bal, "unpaid", 0.0) or 0.0),
+            quota=float(bal.entitled),
+            earned=earned,
+            days=days,
+            counts_against_quota=bool(leave_type.counts_against_quota),
+            is_paid=bool(leave_type.is_paid),
+        )
+        bal.used = new_used
+        bal.unpaid = new_unpaid
+        _touch(bal)
+        session.add(bal)
+
+
+async def _has_approved_wfh(
+    session: AsyncSession, staff_id: str, day: DateOnly
+) -> bool:
+    result = await session.execute(
+        select(WfhRequest.id)
+        .where(
+            WfhRequest.staff_id == staff_id,
+            WfhRequest.work_date == day,
+            WfhRequest.status == RequestStatus.APPROVED,
+        )
+        .limit(1)
+    )
+    return result.scalar_one_or_none() is not None
 
 
 
@@ -402,21 +609,24 @@ async def check_in(
     if policy.require_selfie and not (body.selfie_url and body.selfie_url.strip()):
         raise HTTPException(status_code=400, detail="Selfie is required for check-in")
 
-    allowed_m = effective_geofence_m(location.geofence_m, policy.geofence_m)
-    distance_m = haversine_m(
-        body.latitude, body.longitude, location.latitude, location.longitude
-    )
-    if distance_m > allowed_m:
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "message": "Outside geofence",
-                "distance_m": round(distance_m, 2),
-                "allowed_m": allowed_m,
-            },
-        )
-
     day = today_ist()
+    # Approved WFH for today skips the office geofence check.
+    wfh_today = await _has_approved_wfh(session, staff_id, day)
+    if not wfh_today:
+        allowed_m = effective_geofence_m(location.geofence_m, policy.geofence_m)
+        distance_m = haversine_m(
+            body.latitude, body.longitude, location.latitude, location.longitude
+        )
+        if distance_m > allowed_m:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "message": "Outside geofence",
+                    "distance_m": round(distance_m, 2),
+                    "allowed_m": allowed_m,
+                },
+            )
+
     existing = await session.execute(
         select(AttendanceDay)
         .where(AttendanceDay.staff_id == staff_id, AttendanceDay.work_date == day)
@@ -478,8 +688,9 @@ async def check_out(
     if policy.require_selfie and not (body.selfie_url and body.selfie_url.strip()):
         raise HTTPException(status_code=400, detail="Selfie is required for check-out")
 
-    # Optional geofence on check-out when an office location is linked.
-    if row.office_location_id:
+    wfh_today = await _has_approved_wfh(session, staff_id, day)
+    # Optional geofence on check-out when an office location is linked (skipped for approved WFH).
+    if row.office_location_id and not wfh_today:
         location = await session.get(OfficeLocation, row.office_location_id)
         if location is not None and location.is_active:
             allowed_m = effective_geofence_m(location.geofence_m, policy.geofence_m)
@@ -507,8 +718,426 @@ async def check_out(
         worked_minutes, policy.std_hours, policy.grace_min
     )
     row.status = AttendanceDayStatus.PRESENT
+    if policy.checkout_approval:
+        row.checkout_approval_status = RequestStatus.PENDING
+    else:
+        row.checkout_approval_status = None
     _touch(row)
     session.add(row)
     await session.commit()
     await session.refresh(row)
     return _day_out(row)
+
+
+# --- Employee leave / WFH / balance -------------------------------------------
+
+@router.post("/leaves", response_model=LeaveRequestOut, dependencies=[_employee])
+async def apply_leave(
+    body: LeaveRequestCreate,
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+):
+    staff_id = _require_linked_staff(current_user)
+    row = await _create_leave_request(
+        session,
+        staff_id=staff_id,
+        body=body,
+        filed_by=getattr(current_user, "username", None),
+    )
+    return _leave_out(row)
+
+
+@router.get("/leaves/my", response_model=List[LeaveRequestOut], dependencies=[_employee])
+async def my_leaves(
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+):
+    staff_id = _require_linked_staff(current_user)
+    result = await session.execute(
+        select(LeaveRequest)
+        .where(LeaveRequest.staff_id == staff_id)
+        .order_by(LeaveRequest.start_date.desc(), LeaveRequest.created_at.desc())
+    )
+    return [_leave_out(r) for r in result.scalars().all()]
+
+
+@router.delete("/leaves/{leave_id}", dependencies=[_employee])
+async def cancel_leave(
+    leave_id: str,
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+):
+    staff_id = _require_linked_staff(current_user)
+    row = await session.get(LeaveRequest, leave_id)
+    if row is None or row.staff_id != staff_id:
+        raise HTTPException(status_code=404, detail="Leave request not found")
+    if row.status != RequestStatus.PENDING:
+        raise HTTPException(status_code=400, detail="Only PENDING leave can be cancelled")
+    await session.delete(row)
+    await session.commit()
+    return {"message": "Leave cancelled", "id": leave_id}
+
+
+@router.post("/wfh", response_model=List[WfhRequestOut], dependencies=[_employee])
+async def apply_wfh(
+    body: WfhRequestCreate,
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+):
+    staff_id = _require_linked_staff(current_user)
+    policy = await _get_policy(session)
+    unique_dates = sorted(set(body.dates))
+    if not unique_dates:
+        raise HTTPException(status_code=400, detail="dates must not be empty")
+
+    existing = await session.execute(
+        select(WfhRequest.work_date).where(
+            WfhRequest.staff_id == staff_id,
+            WfhRequest.work_date.in_(unique_dates),
+        )
+    )
+    clashes = list(existing.scalars().all())
+    if clashes:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "WFH already requested for one or more dates",
+                "dates": [d.isoformat() for d in clashes],
+            },
+        )
+
+    now = _utcnow_naive()
+    auto_approve = bool(policy.direct_wfh)
+    status = RequestStatus.APPROVED if auto_approve else RequestStatus.PENDING
+    filed_by = getattr(current_user, "username", None)
+    rows: List[WfhRequest] = []
+    for d in unique_dates:
+        row = WfhRequest(
+            staff_id=staff_id,
+            work_date=d,
+            reason=body.reason,
+            status=status,
+            filed_by=filed_by,
+            decided_by=current_user.id if auto_approve else None,
+            decided_at=now if auto_approve else None,
+        )
+        session.add(row)
+        rows.append(row)
+    await session.commit()
+    for row in rows:
+        await session.refresh(row)
+    return [_wfh_out(r) for r in rows]
+
+
+@router.get("/balance", response_model=LeaveBalanceOut, dependencies=[_employee])
+async def get_leave_balance(
+    year: Optional[int] = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+):
+    staff_id = _require_linked_staff(current_user)
+    policy = await _get_policy(session)
+    yr = year if year is not None else today_ist().year
+    bal = await _get_or_create_balance(session, staff_id, yr, policy)
+    await session.commit()
+    await session.refresh(bal)
+
+    year_start = DateOnly(yr, 1, 1)
+    year_end = DateOnly(yr, 12, 31)
+
+    # Pending days that count against quota (informational)
+    pending_q = await session.execute(
+        select(func.coalesce(func.sum(LeaveRequest.days), 0))
+        .select_from(LeaveRequest)
+        .join(LeaveType, LeaveType.id == LeaveRequest.leave_type_id)
+        .where(
+            LeaveRequest.staff_id == staff_id,
+            LeaveRequest.status == RequestStatus.PENDING,
+            LeaveType.counts_against_quota.is_(True),
+            LeaveRequest.start_date <= year_end,
+            LeaveRequest.end_date >= year_start,
+        )
+    )
+    pending = float(pending_q.scalar() or 0)
+
+    quota = float(bal.entitled)
+    used = float(bal.used)
+    unpaid = float(getattr(bal, "unpaid", 0.0) or 0.0)
+    earned = 0.0  # no separate earned column yet
+    left = compute_leave_left(quota, earned, used)
+    return LeaveBalanceOut(
+        year=yr,
+        quota=quota,
+        used=used,
+        pending=pending,
+        left=left,
+        unpaid=unpaid,
+        earned=earned,
+    )
+
+
+# --- Admin / manager approvals & summary --------------------------------------
+
+@router.post(
+    "/leaves/on-behalf",
+    response_model=LeaveRequestOut,
+    dependencies=[_admin],
+)
+async def leave_on_behalf(
+    body: LeaveOnBehalfCreate,
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+):
+    from server import Staff
+
+    staff = await session.get(Staff, body.staff_id)
+    if staff is None:
+        raise HTTPException(status_code=404, detail="Staff not found")
+    create_body = LeaveRequestCreate(
+        leave_type_id=body.leave_type_id,
+        start_date=body.start_date,
+        end_date=body.end_date,
+        half_day=body.half_day,
+        reason=body.reason,
+    )
+    row = await _create_leave_request(
+        session,
+        staff_id=body.staff_id,
+        body=create_body,
+        filed_by="HR",
+    )
+    _ = current_user
+    return _leave_out(row)
+
+
+@router.get("/approvals", dependencies=[_admin])
+async def list_approvals(
+    type: str = Query(..., pattern="^(leave|wfh|checkout)$"),
+    user_id: Optional[str] = Query(default=None),
+    status: str = Query(default="PENDING"),
+    session: AsyncSession = Depends(get_session),
+):
+    try:
+        status_enum = RequestStatus(status)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=f"Invalid status: {status}") from e
+
+    staff_id: Optional[str] = None
+    if user_id:
+        from server import User
+
+        user = await session.get(User, user_id)
+        if user is None:
+            raise HTTPException(status_code=404, detail="User not found")
+        staff_id = user.linked_staff_id
+        if not staff_id:
+            return []
+
+    if type == "checkout":
+        stmt = select(AttendanceDay).where(
+            AttendanceDay.checkout_approval_status == status_enum
+        )
+        if staff_id:
+            stmt = stmt.where(AttendanceDay.staff_id == staff_id)
+        stmt = stmt.order_by(AttendanceDay.work_date.desc(), AttendanceDay.created_at.asc())
+        result = await session.execute(stmt)
+        return [
+            CheckoutApprovalOut.model_validate(r) for r in result.scalars().all()
+        ]
+
+    if type == "leave":
+        stmt = select(LeaveRequest).where(LeaveRequest.status == status_enum)
+        if staff_id:
+            stmt = stmt.where(LeaveRequest.staff_id == staff_id)
+        stmt = stmt.order_by(LeaveRequest.created_at.asc())
+        result = await session.execute(stmt)
+        return [_leave_out(r) for r in result.scalars().all()]
+
+    stmt = select(WfhRequest).where(WfhRequest.status == status_enum)
+    if staff_id:
+        stmt = stmt.where(WfhRequest.staff_id == staff_id)
+    stmt = stmt.order_by(WfhRequest.work_date.asc(), WfhRequest.created_at.asc())
+    result = await session.execute(stmt)
+    return [_wfh_out(r) for r in result.scalars().all()]
+
+
+@router.post("/approvals/{req_type}/{req_id}/approve", dependencies=[_admin])
+async def approve_request(
+    req_type: str,
+    req_id: str,
+    body: ApprovalDecision = Body(default_factory=ApprovalDecision),
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+):
+    if req_type not in ("leave", "wfh", "checkout"):
+        raise HTTPException(status_code=400, detail="type must be leave, wfh, or checkout")
+
+    policy = await _get_policy(session)
+    now = _utcnow_naive()
+    comment = (body.comment or "").strip() or None
+
+    if req_type == "checkout":
+        row = await session.get(AttendanceDay, req_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Attendance day not found")
+        if row.checkout_approval_status != RequestStatus.PENDING:
+            raise HTTPException(
+                status_code=400, detail="Only PENDING checkout approvals can be approved"
+            )
+        row.checkout_approval_status = RequestStatus.APPROVED
+        if comment:
+            note = (row.notes or "").strip()
+            row.notes = f"{note}\n[checkout approve] {comment}".strip() if note else f"[checkout approve] {comment}"
+        _touch(row)
+        session.add(row)
+        await session.commit()
+        await session.refresh(row)
+        return CheckoutApprovalOut.model_validate(row)
+
+    if req_type == "leave":
+        row = await session.get(LeaveRequest, req_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Leave request not found")
+        if row.status != RequestStatus.PENDING:
+            raise HTTPException(status_code=400, detail="Only PENDING requests can be approved")
+        row.status = RequestStatus.APPROVED
+        row.decided_by = current_user.id
+        row.decided_at = now
+        row.decision_comment = comment
+        _touch(row)
+        session.add(row)
+        await _apply_leave_approval_to_balance(session, row, policy)
+        await session.commit()
+        await session.refresh(row)
+        return _leave_out(row)
+
+    row = await session.get(WfhRequest, req_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="WFH request not found")
+    if row.status != RequestStatus.PENDING:
+        raise HTTPException(status_code=400, detail="Only PENDING requests can be approved")
+    row.status = RequestStatus.APPROVED
+    row.decided_by = current_user.id
+    row.decided_at = now
+    row.decision_comment = comment
+    _touch(row)
+    session.add(row)
+    await session.commit()
+    await session.refresh(row)
+    return _wfh_out(row)
+
+
+@router.post("/approvals/{req_type}/{req_id}/deny", dependencies=[_admin])
+async def deny_request(
+    req_type: str,
+    req_id: str,
+    body: ApprovalDecision = Body(default_factory=ApprovalDecision),
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+):
+    if req_type not in ("leave", "wfh", "checkout"):
+        raise HTTPException(status_code=400, detail="type must be leave, wfh, or checkout")
+
+    now = _utcnow_naive()
+    comment = (body.comment or "").strip() or None
+
+    if req_type == "checkout":
+        row = await session.get(AttendanceDay, req_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Attendance day not found")
+        if row.checkout_approval_status != RequestStatus.PENDING:
+            raise HTTPException(
+                status_code=400, detail="Only PENDING checkout approvals can be denied"
+            )
+        row.checkout_approval_status = RequestStatus.DENIED
+        if comment:
+            note = (row.notes or "").strip()
+            row.notes = f"{note}\n[checkout deny] {comment}".strip() if note else f"[checkout deny] {comment}"
+        _touch(row)
+        session.add(row)
+        await session.commit()
+        await session.refresh(row)
+        return CheckoutApprovalOut.model_validate(row)
+
+    if req_type == "leave":
+        row = await session.get(LeaveRequest, req_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Leave request not found")
+        if row.status != RequestStatus.PENDING:
+            raise HTTPException(status_code=400, detail="Only PENDING requests can be denied")
+        row.status = RequestStatus.DENIED
+        row.decided_by = current_user.id
+        row.decided_at = now
+        row.decision_comment = comment
+        _touch(row)
+        session.add(row)
+        await session.commit()
+        await session.refresh(row)
+        return _leave_out(row)
+
+    row = await session.get(WfhRequest, req_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="WFH request not found")
+    if row.status != RequestStatus.PENDING:
+        raise HTTPException(status_code=400, detail="Only PENDING requests can be denied")
+    row.status = RequestStatus.DENIED
+    row.decided_by = current_user.id
+    row.decided_at = now
+    row.decision_comment = comment
+    _touch(row)
+    session.add(row)
+    await session.commit()
+    await session.refresh(row)
+    return _wfh_out(row)
+
+
+@router.get("/today-summary", response_model=TodaySummaryOut, dependencies=[_admin])
+async def today_summary(session: AsyncSession = Depends(get_session)):
+    from server import Staff
+
+    day = today_ist()
+
+    total = (
+        await session.execute(
+            select(func.count()).select_from(Staff).where(Staff.is_active.is_(True))
+        )
+    ).scalar() or 0
+
+    checked_in = (
+        await session.execute(
+            select(func.count())
+            .select_from(AttendanceDay)
+            .where(
+                AttendanceDay.work_date == day,
+                AttendanceDay.check_in_at.is_not(None),
+            )
+        )
+    ).scalar() or 0
+
+    on_leave = (
+        await session.execute(
+            select(func.count(func.distinct(LeaveRequest.staff_id))).where(
+                LeaveRequest.status == RequestStatus.APPROVED,
+                LeaveRequest.start_date <= day,
+                LeaveRequest.end_date >= day,
+            )
+        )
+    ).scalar() or 0
+
+    wfh = (
+        await session.execute(
+            select(func.count())
+            .select_from(WfhRequest)
+            .where(
+                WfhRequest.work_date == day,
+                WfhRequest.status == RequestStatus.APPROVED,
+            )
+        )
+    ).scalar() or 0
+
+    return TodaySummaryOut(
+        total_employees=int(total),
+        checked_in=int(checked_in),
+        on_leave=int(on_leave),
+        wfh=int(wfh),
+    )

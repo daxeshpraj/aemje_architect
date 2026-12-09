@@ -169,6 +169,99 @@ class AttendanceDayOut(BaseModel):
     worked_hours: Optional[float] = None
     worked_minutes: Optional[float] = None
     office_location_id: Optional[str] = None
+    checkout_approval_status: Optional[str] = None
     notes: Optional[str] = None
     created_at: datetime
     updated_at: datetime
+
+
+class LeaveRequestCreate(BaseModel):
+    leave_type_id: str
+    start_date: DateOnly
+    end_date: DateOnly
+    half_day: bool = False
+    reason: Optional[str] = None
+
+
+class LeaveOnBehalfCreate(LeaveRequestCreate):
+    staff_id: str
+
+
+class LeaveRequestOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    staff_id: str
+    leave_type_id: str
+    start_date: DateOnly
+    end_date: DateOnly
+    half_day: bool
+    days: Optional[float] = None
+    reason: Optional[str] = None
+    status: str
+    filed_by: Optional[str] = None
+    decided_by: Optional[str] = None
+    decided_at: Optional[datetime] = None
+    decision_comment: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class WfhRequestCreate(BaseModel):
+    dates: List[DateOnly] = Field(min_length=1)
+    reason: Optional[str] = None
+
+
+class WfhRequestOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
+
+    id: str
+    staff_id: str
+    date: DateOnly = Field(validation_alias="work_date")
+    reason: Optional[str] = None
+    status: str
+    filed_by: Optional[str] = None
+    decided_by: Optional[str] = None
+    decided_at: Optional[datetime] = None
+    decision_comment: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class CheckoutApprovalOut(BaseModel):
+    """AttendanceDay projected as a checkout approval item."""
+
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
+
+    id: str
+    staff_id: str
+    date: DateOnly = Field(validation_alias="work_date")
+    check_in_at: Optional[datetime] = None
+    check_out_at: Optional[datetime] = None
+    checkout_approval_status: Optional[str] = None
+    office_location_id: Optional[str] = None
+    worked_hours: Optional[float] = None
+    notes: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class LeaveBalanceOut(BaseModel):
+    year: int
+    quota: float
+    used: float
+    pending: float
+    left: float
+    unpaid: float
+    earned: float
+
+
+class ApprovalDecision(BaseModel):
+    comment: Optional[str] = None
+
+
+class TodaySummaryOut(BaseModel):
+    total_employees: int
+    checked_in: int
+    on_leave: int
+    wfh: int
