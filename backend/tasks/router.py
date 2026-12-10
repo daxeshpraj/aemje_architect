@@ -8,7 +8,7 @@ from datetime import datetime, time, timedelta
 from typing import Dict, List, Optional, Set, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import and_, case, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.deps import (
@@ -29,6 +29,7 @@ from tasks.models import (
     TaskChecklistItem,
     TaskPriority,
     TaskRecurrence,
+    TaskReminder,
     TaskReviewStatus,
     TaskStatus,
     _utcnow_naive,
@@ -46,12 +47,15 @@ from tasks.schemas import (
     ChecklistTemplateOut,
     ChecklistTemplateUpdate,
     CommentCreate,
+    ReminderOut,
     ReviewBody,
     SendForReviewOut,
     TaskCreate,
     TaskDetailOut,
     TaskListItemOut,
     TaskListOut,
+    TaskPersonOut,
+    TaskProjectOut,
     TaskStatusCreate,
     TaskStatusOut,
     TaskStatusUpdate,
@@ -311,12 +315,76 @@ def _parse_due_bound(value: Optional[str], *, end: bool) -> Optional[datetime]:
     return dt
 
 
+def _as_naive_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(UTC).replace(tzinfo=None)
+    return dt
+
+
+async def _checklist_counts(
+    session: AsyncSession, task_ids: List[str]
+) -> Dict[str, Tuple[int, int]]:
+    """Return {task_id: (total, done)} via one grouped query."""
+    if not task_ids:
+        return {}
+    result = await session.execute(
+        select(
+            TaskChecklistItem.task_id,
+            func.count().label("total"),
+            func.coalesce(
+                func.sum(
+                    case((TaskChecklistItem.is_done.is_(True), 1), else_=0)
+                ),
+                0,
+            ).label("done"),
+        )
+        .where(TaskChecklistItem.task_id.in_(task_ids))
+        .group_by(TaskChecklistItem.task_id)
+    )
+    out: Dict[str, Tuple[int, int]] = {}
+    for task_id, total, done in result.all():
+        out[task_id] = (int(total or 0), int(done or 0))
+    return out
+
+
+async def _replace_reminders(
+    session: AsyncSession,
+    task_id: str,
+    reminders: Optional[List[datetime]],
+) -> None:
+    """Replace all reminder rows when reminders is not None (incl. empty list)."""
+    if reminders is None:
+        return
+    existing = await session.execute(
+        select(TaskReminder).where(TaskReminder.task_id == task_id)
+    )
+    for row in existing.scalars().all():
+        await session.delete(row)
+    await session.flush()
+    for dt in reminders:
+        naive = _as_naive_utc(dt)
+        if naive is None:
+            continue
+        session.add(
+            TaskReminder(
+                id=str(uuid.uuid4()),
+                task_id=task_id,
+                remind_at=naive,
+                sent_at=None,
+            )
+        )
+
+
 def _list_item(
     task: Task,
     *,
     names: Dict[str, str],
     statuses: Dict[str, TaskStatus],
     now: datetime,
+    checklist_total: int = 0,
+    checklist_done: int = 0,
 ) -> TaskListItemOut:
     st = statuses.get(task.status_id)
     return TaskListItemOut(
@@ -347,6 +415,8 @@ def _list_item(
         overdue=is_overdue(
             due_at=task.due_at, now=now, completed_at=task.completed_at
         ),
+        checklist_total=checklist_total,
+        checklist_done=checklist_done,
     )
 
 
@@ -659,9 +729,6 @@ async def list_tasks(
     elif sort_key == "rank":
         order = Task.rank.asc()
     elif sort_key == "priority":
-        # Fetch then sort in Python for enum order (small pages) — use CASE for SQL.
-        from sqlalchemy import case
-
         order = case(
             (Task.priority == TaskPriority.CRITICAL, 0),
             (Task.priority == TaskPriority.HIGH, 1),
@@ -689,10 +756,73 @@ async def list_tasks(
             user_ids.add(t.reviewer_id)
     names = await _user_name_map(session, user_ids)
     statuses = await _status_map(session)
-    items = [
-        _list_item(t, names=names, statuses=statuses, now=now) for t in rows
-    ]
+    counts = await _checklist_counts(session, [t.id for t in rows])
+    items: List[TaskListItemOut] = []
+    for t in rows:
+        total_c, done_c = counts.get(t.id, (0, 0))
+        item = _list_item(
+            t,
+            names=names,
+            statuses=statuses,
+            now=now,
+            checklist_total=total_c,
+            checklist_done=done_c,
+        )
+        # Re-validate from dump so computed fields are never dropped as "unset".
+        items.append(TaskListItemOut.model_validate(item.model_dump()))
     return TaskListOut(items=items, total=total, page=page, page_size=page_size)
+
+
+# ---------------------------------------------------------------------------
+# People / projects pickers (tasks module)
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/people",
+    response_model=List[TaskPersonOut],
+    dependencies=[_tasks_user],
+)
+async def list_task_people(session: AsyncSession = Depends(get_session)):
+    """Active users for assignee/reviewer pickers (no emails/roles)."""
+    from server import Staff, User
+
+    result = await session.execute(
+        select(User, Staff)
+        .outerjoin(Staff, User.linked_staff_id == Staff.id)
+        .where(
+            or_(User.linked_staff_id.is_(None), Staff.is_active.is_(True))
+        )
+        .order_by(User.full_name, User.username)
+    )
+    out: List[TaskPersonOut] = []
+    for user, staff in result.all():
+        name = (staff.name if staff else None) or user.full_name or user.username
+        out.append(
+            TaskPersonOut(
+                id=user.id,
+                name=name,
+                linked_staff_id=user.linked_staff_id,
+            )
+        )
+    return out
+
+
+@router.get(
+    "/projects",
+    response_model=List[TaskProjectOut],
+    dependencies=[_tasks_user],
+)
+async def list_task_projects(session: AsyncSession = Depends(get_session)):
+    """Active projects for task project select/filter."""
+    from server import Project, ProjectStatus
+
+    result = await session.execute(
+        select(Project.id, Project.name)
+        .where(Project.status == ProjectStatus.ACTIVE)
+        .order_by(Project.name)
+    )
+    return [TaskProjectOut(id=row[0], name=row[1]) for row in result.all()]
 
 
 # ---------------------------------------------------------------------------
@@ -960,6 +1090,7 @@ async def create_task(
 
     session.add(task)
     await session.flush()
+    await _replace_reminders(session, task.id, body.reminders)
     await _add_activity(
         session,
         task_id=task.id,
@@ -1005,9 +1136,13 @@ async def update_task(
     task = await _get_task_or_404(session, task_id)
     full, status_only = await _require_any_edit(session, current_user, task)
     data = body.model_dump(exclude_unset=True)
+    reminders_set = "reminders" in data
+    reminders_val = data.pop("reminders", None) if reminders_set else None
 
     if status_only and not full:
         disallowed = set(data.keys()) - _REVIEWER_ONLY_FIELDS
+        if reminders_set:
+            disallowed.add("reminders")
         if disallowed:
             raise HTTPException(
                 status_code=403,
@@ -1092,6 +1227,9 @@ async def update_task(
                 new_status=new_status,
                 old_status=old_status,
             )
+
+    if reminders_set:
+        await _replace_reminders(session, task.id, reminders_val or [])
 
     _touch(task)
     session.add(task)
@@ -1590,6 +1728,17 @@ async def _task_detail(session: AsyncSession, task_id: str) -> TaskDetailOut:
         .scalars()
         .all()
     )
+    reminder_rows = list(
+        (
+            await session.execute(
+                select(TaskReminder)
+                .where(TaskReminder.task_id == task_id)
+                .order_by(TaskReminder.remind_at.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
 
     user_ids: Set[str] = {
         task.assignee_id,
@@ -1604,7 +1753,15 @@ async def _task_detail(session: AsyncSession, task_id: str) -> TaskDetailOut:
             user_ids.add(c.done_by)
     names = await _user_name_map(session, user_ids)
 
-    base = _list_item(task, names=names, statuses=statuses, now=now)
+    checklist_done = sum(1 for c in checklist_rows if c.is_done)
+    base = _list_item(
+        task,
+        names=names,
+        statuses=statuses,
+        now=now,
+        checklist_total=len(checklist_rows),
+        checklist_done=checklist_done,
+    )
     checklist = []
     for c in checklist_rows:
         item = ChecklistItemOut.model_validate(c)
@@ -1626,4 +1783,5 @@ async def _task_detail(session: AsyncSession, task_id: str) -> TaskDetailOut:
         checklist=checklist,
         attachments=attachments,
         activity=activity,
+        reminders=[ReminderOut.model_validate(r) for r in reminder_rows],
     )

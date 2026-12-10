@@ -54,6 +54,27 @@ def record(results: list, name: str, ok: bool, detail: str = "") -> None:
     results.append((name, "PASS" if ok else "FAIL", detail))
 
 
+def expect_status(r: requests.Response, expected: int | set[int], label: str) -> bool:
+    """Return True if status matches; always print body on unexpected status."""
+    allowed = {expected} if isinstance(expected, int) else set(expected)
+    if r.status_code in allowed:
+        return True
+    body = r.text
+    try:
+        body = r.json()
+    except Exception:
+        pass
+    print(f"UNEXPECTED {r.status_code} on {label} (expected {sorted(allowed)}): {body}")
+    return False
+
+
+def iso_z(dt: datetime) -> str:
+    """UTC ISO string ending in Z (naive values treated as UTC)."""
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt.isoformat() + "Z"
+
+
 def main() -> int:
     admin_user = require_env("ADMIN_USER")
     staff_user = require_env("STAFF_USER")
@@ -111,8 +132,9 @@ def main() -> int:
     try:
         # --- statuses list ---
         r = requests.get(f"{BASE}/api/tasks/statuses", headers=staff_h, timeout=30)
-        record(results, "GET /tasks/statuses", r.status_code == 200, str(r.status_code))
-        statuses = r.json() if r.status_code == 200 else []
+        ok = expect_status(r, 200, "GET /tasks/statuses")
+        record(results, "GET /tasks/statuses", ok, str(r.status_code))
+        statuses = r.json() if ok else []
         creation = next(
             (s for s in statuses if s.get("automation") == "CREATION"), None
         )
@@ -121,6 +143,33 @@ def main() -> int:
         )
         in_progress = next((s for s in statuses if s.get("name") == "In-Progress"), None)
         record(results, "seed CREATION/COMPLETION", bool(creation and completion))
+
+        # --- people / projects pickers (staff) ---
+        r = requests.get(f"{BASE}/api/tasks/people", headers=staff_h, timeout=30)
+        ok = expect_status(r, 200, "GET /tasks/people")
+        people = r.json() if ok else []
+        record(
+            results,
+            "staff GET /tasks/people",
+            ok
+            and isinstance(people, list)
+            and all(
+                set(p.keys()) <= {"id", "name", "linked_staff_id"} for p in people
+            )
+            and any(p.get("id") == staff_id for p in people),
+            str(r.status_code),
+        )
+        r = requests.get(f"{BASE}/api/tasks/projects", headers=staff_h, timeout=30)
+        ok = expect_status(r, 200, "GET /tasks/projects")
+        projects = r.json() if ok else None
+        record(
+            results,
+            "staff GET /tasks/projects",
+            ok
+            and isinstance(projects, list)
+            and all(set(p.keys()) <= {"id", "name"} for p in (projects or [])),
+            str(r.status_code),
+        )
 
         # --- staff 403 on admin create status ---
         r = requests.post(
@@ -134,7 +183,12 @@ def main() -> int:
             },
             timeout=30,
         )
-        record(results, "staff 403 POST /statuses", r.status_code == 403, str(r.status_code))
+        record(
+            results,
+            "staff 403 POST /statuses",
+            expect_status(r, 403, "POST /tasks/statuses (staff)"),
+            str(r.status_code),
+        )
 
         # --- admin template CRUD ---
         r = requests.post(
@@ -147,8 +201,9 @@ def main() -> int:
             },
             timeout=30,
         )
-        record(results, "admin create template", r.status_code == 200, str(r.status_code))
-        if r.status_code == 200:
+        ok = expect_status(r, 200, "POST /tasks/checklist-templates")
+        record(results, "admin create template", ok, str(r.status_code))
+        if ok:
             created_template_ids.append(r.json()["id"])
         template_id = created_template_ids[0] if created_template_ids else None
 
@@ -161,27 +216,36 @@ def main() -> int:
         record(
             results,
             "staff 403 POST /checklist-templates",
-            r.status_code == 403,
+            expect_status(r, 403, "POST /tasks/checklist-templates (staff)"),
             str(r.status_code),
         )
 
-        # --- create task ---
-        due = (datetime.now(timezone.utc) + timedelta(days=2)).replace(tzinfo=None)
+        # --- create task (with reminders) ---
+        # Use naive UTC + "Z" (not aware.isoformat()+"Z" which becomes "...+00:00Z").
+        due = (datetime.now(timezone.utc) + timedelta(days=2)).replace(
+            tzinfo=None, microsecond=0
+        )
+        rem1 = (datetime.now(timezone.utc) + timedelta(days=1)).replace(
+            tzinfo=None, minute=0, second=0, microsecond=0
+        )
+        rem2 = rem1 + timedelta(hours=5)
         create_body = {
             "title": "__test_task_create__",
             "description": "manual test",
             "priority": "HIGH",
             "rank": 10,
-            "due_at": due.isoformat() + "Z",
+            "due_at": iso_z(due),
             "recurrence": "NONE",
+            "reminders": [iso_z(rem1), iso_z(rem2)],
         }
         if reviewer_id != staff_id:
             create_body["reviewer_id"] = reviewer_id
         r = requests.post(
             f"{BASE}/api/tasks", headers=staff_h, json=create_body, timeout=30
         )
-        record(results, "POST /tasks create", r.status_code == 200, str(r.status_code))
-        task = r.json() if r.status_code == 200 else {}
+        ok_create = expect_status(r, 200, "POST /tasks create")
+        record(results, "POST /tasks create", ok_create, str(r.status_code))
+        task = r.json() if ok_create else {}
         task_id = task.get("id")
         if task_id:
             created_task_ids.append(task_id)
@@ -196,6 +260,41 @@ def main() -> int:
             ),
             task.get("code", ""),
         )
+        rem_out = task.get("reminders") or []
+        record(
+            results,
+            "reminders on create detail",
+            len(rem_out) == 2 and all(x.get("remind_at") for x in rem_out),
+            f"n={len(rem_out)}",
+        )
+        if task_id:
+            r = requests.get(
+                f"{BASE}/api/tasks/{task_id}", headers=staff_h, timeout=30
+            )
+            ok_get = expect_status(r, 200, f"GET /tasks/{task_id}")
+            got = r.json().get("reminders") if ok_get else []
+            record(
+                results,
+                "reminders GET round-trip",
+                ok_get and len(got or []) == 2,
+                str(r.status_code),
+            )
+            # Replace with a single reminder via PATCH
+            rem3 = rem1 + timedelta(days=2)
+            r = requests.patch(
+                f"{BASE}/api/tasks/{task_id}",
+                headers=staff_h,
+                json={"reminders": [iso_z(rem3)]},
+                timeout=30,
+            )
+            ok_patch = expect_status(r, 200, f"PATCH /tasks/{task_id} reminders")
+            patched = r.json().get("reminders") if ok_patch else []
+            record(
+                results,
+                "reminders PATCH replace",
+                ok_patch and len(patched or []) == 1,
+                f"n={len(patched or [])}",
+            )
 
         # --- edit + activity ---
         if task_id:
@@ -205,8 +304,9 @@ def main() -> int:
                 json={"title": "__test_task_edited__", "rank": 20},
                 timeout=30,
             )
-            record(results, "PATCH /tasks edit", r.status_code == 200, str(r.status_code))
-            detail = r.json() if r.status_code == 200 else {}
+            ok = expect_status(r, 200, f"PATCH /tasks/{task_id} edit")
+            record(results, "PATCH /tasks edit", ok, str(r.status_code))
+            detail = r.json() if ok else {}
             acts = detail.get("activity") or []
             field_acts = [
                 a
@@ -229,13 +329,14 @@ def main() -> int:
                 json={"template_id": template_id},
                 timeout=30,
             )
+            ok = expect_status(r, 200, f"POST /tasks/{task_id}/checklist/import")
             record(
                 results,
                 "checklist import",
-                r.status_code == 200 and len(r.json()) == 2,
+                ok and len(r.json()) == 2,
                 str(r.status_code),
             )
-            items = r.json() if r.status_code == 200 else []
+            items = r.json() if ok else []
             if items:
                 item_id = items[0]["id"]
                 r = requests.patch(
@@ -244,15 +345,56 @@ def main() -> int:
                     json={"is_done": True},
                     timeout=30,
                 )
-                body = r.json() if r.status_code == 200 else {}
+                ok = expect_status(r, 200, f"PATCH checklist/{item_id}")
+                body = r.json() if ok else {}
                 record(
                     results,
                     "checklist tick done_by/done_at",
-                    r.status_code == 200
+                    ok
                     and body.get("is_done") is True
                     and bool(body.get("done_by"))
                     and bool(body.get("done_at")),
                     str(r.status_code),
+                )
+                # Title was edited above — search edited title (or match by id).
+                r = requests.get(
+                    f"{BASE}/api/tasks",
+                    headers=staff_h,
+                    params={
+                        "scope": "my",
+                        "q": "__test_task_edited__",
+                        "page_size": 50,
+                    },
+                    timeout=30,
+                )
+                ok = expect_status(r, 200, "GET /tasks list checklist counts")
+                listed = (r.json().get("items") or []) if ok else []
+                row = next((i for i in listed if i.get("id") == task_id), None)
+                counts_ok = bool(
+                    row
+                    and row.get("checklist_total") == 2
+                    and row.get("checklist_done") == 1
+                )
+                if not counts_ok:
+                    sample = row or (listed[0] if listed else None)
+                    keys = sorted(sample.keys()) if isinstance(sample, dict) else None
+                    print(
+                        "list checklist_total/done failure — "
+                        f"found_row={bool(row)} keys={keys} "
+                        f"sample_counts="
+                        f"total={sample.get('checklist_total') if sample else None} "
+                        f"done={sample.get('checklist_done') if sample else None} "
+                        f"listed_n={len(listed)}"
+                    )
+                record(
+                    results,
+                    "list checklist_total/done",
+                    counts_ok,
+                    (
+                        f"total={row.get('checklist_total')} done={row.get('checklist_done')}"
+                        if row
+                        else "missing row (check q/title)"
+                    ),
                 )
 
         # --- comment ---

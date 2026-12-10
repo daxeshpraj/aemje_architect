@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime
-from typing import List, Optional
+from datetime import datetime, timezone
+from typing import Annotated, Any, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 
 from tasks.models import (
     TaskActivityType,
@@ -14,6 +14,45 @@ from tasks.models import (
     TaskRecurrence,
     TaskReviewStatus,
 )
+
+
+def _parse_utc_naive(value: Any) -> Optional[datetime]:
+    """Accept ISO datetimes with/without timezone; store as naive UTC.
+
+    Strings like '...Z', '...+00:00', '...+05:30', or naive ISO are OK.
+    Also tolerates accidental '...+00:00Z'. None stays None.
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        # Strip a trailing Z/z (including after an offset).
+        if raw.endswith(("Z", "z")):
+            raw = raw[:-1]
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError as exc:
+            raise ValueError(f"Invalid datetime: {value!r}") from exc
+    else:
+        raise ValueError(f"Expected datetime or ISO string, got {type(value).__name__}")
+
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+UtcNaiveDatetime = Annotated[
+    datetime,
+    BeforeValidator(_parse_utc_naive),
+]
+OptionalUtcNaiveDatetime = Annotated[
+    Optional[datetime],
+    BeforeValidator(_parse_utc_naive),
+]
 
 
 class TaskStatusOut(BaseModel):
@@ -145,9 +184,10 @@ class TaskCreate(BaseModel):
     status_id: Optional[str] = None
     priority: TaskPriority = TaskPriority.MEDIUM
     rank: int = Field(default=50, ge=1, le=99)
-    due_at: Optional[datetime] = None
+    due_at: OptionalUtcNaiveDatetime = None
     recurrence: TaskRecurrence = TaskRecurrence.NONE
     project_id: Optional[str] = None
+    reminders: Optional[List[UtcNaiveDatetime]] = None
 
 
 class TaskUpdate(BaseModel):
@@ -158,10 +198,11 @@ class TaskUpdate(BaseModel):
     status_id: Optional[str] = None
     priority: Optional[TaskPriority] = None
     rank: Optional[int] = Field(default=None, ge=1, le=99)
-    due_at: Optional[datetime] = None
+    due_at: OptionalUtcNaiveDatetime = None
     recurrence: Optional[TaskRecurrence] = None
     project_id: Optional[str] = None
     review_status: Optional[TaskReviewStatus] = None
+    reminders: Optional[List[UtcNaiveDatetime]] = None
 
 
 class TaskListItemOut(BaseModel):
@@ -190,6 +231,17 @@ class TaskListItemOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     overdue: bool = False
+    # Always present on list/detail (computed; not ORM columns).
+    checklist_total: int = Field(default=0)
+    checklist_done: int = Field(default=0)
+
+    model_config = {"from_attributes": True}
+
+
+class ReminderOut(BaseModel):
+    id: str
+    remind_at: datetime
+    sent_at: Optional[datetime] = None
 
     model_config = {"from_attributes": True}
 
@@ -198,6 +250,18 @@ class TaskDetailOut(TaskListItemOut):
     checklist: List[ChecklistItemOut] = Field(default_factory=list)
     attachments: List[AttachmentOut] = Field(default_factory=list)
     activity: List[ActivityOut] = Field(default_factory=list)
+    reminders: List[ReminderOut] = Field(default_factory=list)
+
+
+class TaskPersonOut(BaseModel):
+    id: str
+    name: str
+    linked_staff_id: Optional[str] = None
+
+
+class TaskProjectOut(BaseModel):
+    id: str
+    name: str
 
 
 class TaskListOut(BaseModel):
