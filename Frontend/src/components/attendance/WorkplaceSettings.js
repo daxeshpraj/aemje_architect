@@ -298,6 +298,7 @@ export default function WorkplaceSettings() {
         auto_leave: !!policy.auto_leave,
         direct_wfh: !!policy.direct_wfh,
         allow_self_approval: !!policy.allow_self_approval,
+        tracking_start_date: policy.tracking_start_date || null,
       };
       const res = await axios.put(`${API}/attendance/policy`, payload);
       const savedHours = normalizeDayHours(res.data.day_hours);
@@ -654,6 +655,22 @@ export default function WorkplaceSettings() {
                         onCheckedChange={(v) => setPolicy({ ...policy, checkout_approval: v })}
                       />
                     </div>
+                  </div>
+                  <div className="max-w-sm">
+                    <Label className="mb-1 block">Attendance tracking starts from</Label>
+                    <Input
+                      type="date"
+                      value={policy.tracking_start_date || ""}
+                      onChange={(e) =>
+                        setPolicy({
+                          ...policy,
+                          tracking_start_date: e.target.value || null,
+                        })
+                      }
+                    />
+                    <p className="text-xs text-gray-500 mt-1">
+                      Days before this date are excluded from working / present / absent
+                    </p>
                   </div>
                 </section>
 

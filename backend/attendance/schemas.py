@@ -28,6 +28,7 @@ class AttendancePolicyOut(BaseModel):
     auto_leave: bool
     direct_wfh: bool
     allow_self_approval: bool = False
+    tracking_start_date: Optional[DateOnly] = None
     created_at: datetime
     updated_at: datetime
 
@@ -60,6 +61,7 @@ class AttendancePolicyUpdate(BaseModel):
     auto_leave: Optional[bool] = None
     direct_wfh: Optional[bool] = None
     allow_self_approval: Optional[bool] = None
+    tracking_start_date: Optional[DateOnly] = None
 
     @field_validator("working_days")
     @classmethod

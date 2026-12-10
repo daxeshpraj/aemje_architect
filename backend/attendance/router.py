@@ -24,10 +24,9 @@ from attendance.models import (
     _utcnow_naive,
 )
 from attendance.report_util import (
+    attendance_presence_stats,
     excel_response,
-    iter_dates,
     report_filename,
-    working_days_fraction,
 )
 from attendance.service import (
     apply_leave_days_to_balance,
@@ -1778,7 +1777,14 @@ async def live_tracker(
             else None
         )
 
-        if staff.id in leave_staff:
+        join_d = _as_date(getattr(staff, "join_date", None))
+        tracking_start = _as_date(getattr(policy, "tracking_start_date", None))
+        before_tracking = tracking_start is not None and day < tracking_start
+        before_join = join_d is not None and day < join_d
+
+        if before_tracking or before_join:
+            status = "NOT_YET"
+        elif staff.id in leave_staff:
             status = "LEAVE"
             on_leave += 1
         elif staff.id in wfh_staff:
@@ -1790,6 +1796,9 @@ async def live_tracker(
         elif is_off_day:
             status = "HOLIDAY" if is_holiday else "WEEKLY_OFF"
             off += 1
+        elif is_today:
+            # Today with no check-in is not absent until the day ends.
+            status = "NOT_YET"
         else:
             status = "ABSENT"
             absent += 1
@@ -1918,12 +1927,22 @@ async def today_summary(
 
 # --- Reports (admin = all; manager = team; else 403) ---------------------------
 
+def _as_date(value) -> Optional[DateOnly]:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, DateOnly):
+        return value
+    return None
+
+
 async def _report_scope_staff_ids(
     session: AsyncSession,
     current_user,
     staff_id: Optional[str],
-) -> Tuple[List[str], Dict[str, str]]:
-    """Active staff ids + names visible to the caller. 403 if neither admin nor manager."""
+) -> Tuple[List[str], Dict[str, str], Dict[str, Optional[DateOnly]]]:
+    """Active staff ids + names + join dates. 403 if neither admin nor manager."""
     from server import Staff
 
     is_admin = await _is_attendance_admin(session, current_user)
@@ -1944,7 +1963,9 @@ async def _report_scope_staff_ids(
             raise HTTPException(status_code=403, detail="Not enough permissions")
         stmt = stmt.where(Staff.id == staff_id)
     rows = list((await session.execute(stmt)).scalars().all())
-    return [s.id for s in rows], {s.id: s.name for s in rows}
+    names = {s.id: s.name for s in rows}
+    joins = {s.id: _as_date(getattr(s, "join_date", None)) for s in rows}
+    return [s.id for s in rows], names, joins
 
 
 async def _finalize_days_in_range(
@@ -1993,10 +2014,13 @@ async def report_summary(
 ):
     if to_date < from_date:
         raise HTTPException(status_code=400, detail="'to' must be on or after 'from'")
-    staff_ids, names = await _report_scope_staff_ids(session, current_user, staff_id)
+    staff_ids, names, joins = await _report_scope_staff_ids(
+        session, current_user, staff_id
+    )
     policy = await _get_policy(session)
     holidays = await _holiday_dates_in_range(session, from_date, to_date)
-    wd_frac = working_days_fraction(policy, from_date, to_date, holidays)
+    tracking_start = _as_date(getattr(policy, "tracking_start_date", None))
+    today = today_ist()
 
     days = await _finalize_days_in_range(session, staff_ids, from_date, to_date, policy)
     days_by_staff: Dict[str, List[AttendanceDay]] = {sid: [] for sid in staff_ids}
@@ -2017,7 +2041,9 @@ async def report_summary(
         leave_rows = list(lr.scalars().all())
         type_ids = {r.leave_type_id for r in leave_rows}
         if type_ids:
-            tr = await session.execute(select(LeaveType).where(LeaveType.id.in_(list(type_ids))))
+            tr = await session.execute(
+                select(LeaveType).where(LeaveType.id.in_(list(type_ids)))
+            )
             leave_types = {t.id: t for t in tr.scalars().all()}
 
     wfh_rows: List[WfhRequest] = []
@@ -2031,32 +2057,29 @@ async def report_summary(
         )
         wfh_rows = list(wr.scalars().all())
 
-    leave_approved_days: Dict[str, float] = {sid: 0.0 for sid in staff_ids}
     leave_pending_days: Dict[str, float] = {sid: 0.0 for sid in staff_ids}
     unpaid_days: Dict[str, float] = {sid: 0.0 for sid in staff_ids}
     leave_dates_approved: Dict[str, Set[DateOnly]] = {sid: set() for sid in staff_ids}
     for lv in leave_rows:
         days_v = float(lv.days or 0)
         if lv.status == RequestStatus.APPROVED:
-            leave_approved_days[lv.staff_id] = leave_approved_days.get(lv.staff_id, 0) + days_v
             lt = leave_types.get(lv.leave_type_id)
             if lt is not None and not lt.is_paid:
                 unpaid_days[lv.staff_id] = unpaid_days.get(lv.staff_id, 0) + days_v
-            # Mark calendar dates covered (for absent calc)
             cursor = max(lv.start_date, from_date)
             end = min(lv.end_date, to_date)
             while cursor <= end:
                 leave_dates_approved.setdefault(lv.staff_id, set()).add(cursor)
                 cursor += timedelta(days=1)
         elif lv.status == RequestStatus.PENDING:
-            leave_pending_days[lv.staff_id] = leave_pending_days.get(lv.staff_id, 0) + days_v
+            leave_pending_days[lv.staff_id] = (
+                leave_pending_days.get(lv.staff_id, 0) + days_v
+            )
 
-    wfh_approved: Dict[str, int] = {sid: 0 for sid in staff_ids}
     wfh_pending: Dict[str, int] = {sid: 0 for sid in staff_ids}
     wfh_dates_approved: Dict[str, Set[DateOnly]] = {sid: set() for sid in staff_ids}
     for w in wfh_rows:
         if w.status == RequestStatus.APPROVED:
-            wfh_approved[w.staff_id] = wfh_approved.get(w.staff_id, 0) + 1
             wfh_dates_approved.setdefault(w.staff_id, set()).add(w.work_date)
         elif w.status == RequestStatus.PENDING:
             wfh_pending[w.staff_id] = wfh_pending.get(w.staff_id, 0) + 1
@@ -2067,7 +2090,18 @@ async def report_summary(
         present_dates = {
             d.work_date for d in staff_days if d.first_check_in_at is not None
         }
-        present_count = len(present_dates)
+        stats = attendance_presence_stats(
+            policy,
+            from_date,
+            to_date,
+            holiday_dates=holidays,
+            tracking_start=tracking_start,
+            join_date=joins.get(sid),
+            today=today,
+            present_dates=present_dates,
+            leave_dates=leave_dates_approved.get(sid, set()),
+            wfh_dates=wfh_dates_approved.get(sid, set()),
+        )
         worked_vals = [
             float(d.worked_minutes)
             for d in staff_days
@@ -2091,34 +2125,21 @@ async def report_summary(
         )
         total_away_hours = round(sum(away_vals) / 60.0, 2) if away_vals else 0.0
 
-        absent = 0
-        for day in iter_dates(from_date, to_date):
-            hrs = hours_for_date(policy, day, holiday_dates=holidays)
-            if hrs <= 0:
-                continue
-            if day in present_dates:
-                continue
-            if day in leave_dates_approved.get(sid, set()):
-                continue
-            if day in wfh_dates_approved.get(sid, set()):
-                continue
-            absent += 1
-
         out.append(
             {
                 "staff_id": sid,
                 "staff_name": names.get(sid),
-                "working_days": wd_frac,
-                "present_days": present_count,
-                "absent_days": absent,
+                "working_days": stats["working_days"],
+                "present_days": stats["present_days"],
+                "absent_days": stats["absent_days"],
                 "avg_worked_hours": avg_hours,
                 "undertime_count": undertime,
                 "overtime_count": overtime,
                 "total_away_hours": total_away_hours,
-                "leaves_approved_days": round(leave_approved_days.get(sid, 0), 2),
+                "leaves_approved_days": stats["leave_days"],
                 "leaves_pending_days": round(leave_pending_days.get(sid, 0), 2),
                 "unpaid_days": round(unpaid_days.get(sid, 0), 2),
-                "wfh_approved": wfh_approved.get(sid, 0),
+                "wfh_approved": stats["wfh_days"],
                 "wfh_pending": wfh_pending.get(sid, 0),
             }
         )
@@ -2169,7 +2190,9 @@ async def report_details(
             )
         punct_filter = key
 
-    staff_ids, names = await _report_scope_staff_ids(session, current_user, staff_id)
+    staff_ids, names, _joins = await _report_scope_staff_ids(
+        session, current_user, staff_id
+    )
     policy = await _get_policy(session)
     days = await _finalize_days_in_range(session, staff_ids, from_date, to_date, policy)
 
@@ -2253,7 +2276,9 @@ async def report_leaves(
 ):
     if to_date < from_date:
         raise HTTPException(status_code=400, detail="'to' must be on or after 'from'")
-    staff_ids, names = await _report_scope_staff_ids(session, current_user, staff_id)
+    staff_ids, names, _joins = await _report_scope_staff_ids(
+        session, current_user, staff_id
+    )
     if not staff_ids:
         return [] if (format or "").lower() != "xlsx" else excel_response(
             [],
@@ -2337,7 +2362,9 @@ async def report_wfh(
 ):
     if to_date < from_date:
         raise HTTPException(status_code=400, detail="'to' must be on or after 'from'")
-    staff_ids, names = await _report_scope_staff_ids(session, current_user, staff_id)
+    staff_ids, names, _joins = await _report_scope_staff_ids(
+        session, current_user, staff_id
+    )
     if not staff_ids:
         empty = []
         if (format or "").lower() == "xlsx":
@@ -2407,7 +2434,9 @@ async def report_leave_quota(
     current_user=Depends(get_current_user),
 ):
     yr = year if year is not None else today_ist().year
-    staff_ids, names = await _report_scope_staff_ids(session, current_user, staff_id)
+    staff_ids, names, _joins = await _report_scope_staff_ids(
+        session, current_user, staff_id
+    )
     policy = await _get_policy(session)
     year_start = DateOnly(yr, 1, 1)
     year_end = DateOnly(yr, 12, 31)

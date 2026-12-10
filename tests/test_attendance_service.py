@@ -14,7 +14,10 @@ BACKEND = Path(__file__).resolve().parents[1] / "backend"
 sys.path.insert(0, str(BACKEND))
 
 from attendance.models import PunctualityStatus  # noqa: E402
-from attendance.report_util import working_days_fraction  # noqa: E402
+from attendance.report_util import (  # noqa: E402
+    attendance_presence_stats,
+    working_days_fraction,
+)
 from attendance.service import (  # noqa: E402
     apply_leave_days_to_balance,
     compute_leave_left,
@@ -110,20 +113,72 @@ def test_punctuality_weekday_within_grace():
     assert compute_punctuality(511, 8, 30) == PunctualityStatus.OVERTIME
 
 
+HALF_SAT = SimpleNamespace(
+    day_hours={
+        "MON": 8,
+        "TUE": 8,
+        "WED": 8,
+        "THU": 8,
+        "FRI": 8,
+        "SAT": 4,
+        "SUN": 0,
+    },
+    saturday_off_weeks=[],
+)
+
+
 def test_working_days_mon_sat_half_saturday():
-    policy = SimpleNamespace(
-        day_hours={
-            "MON": 8,
-            "TUE": 8,
-            "WED": 8,
-            "THU": 8,
-            "FRI": 8,
-            "SAT": 4,
-            "SUN": 0,
-        },
-        saturday_off_weeks=[],
+    assert working_days_fraction(HALF_SAT, date(2026, 12, 7), date(2026, 12, 12), set()) == 5.5
+
+
+def test_absent_weighted_mon_sat_no_checkins():
+    # Past week relative to today=next Monday → all 5.5 counted absent.
+    mon, sat = date(2026, 12, 7), date(2026, 12, 12)
+    stats = attendance_presence_stats(
+        HALF_SAT,
+        mon,
+        sat,
+        holiday_dates=set(),
+        today=date(2026, 12, 14),
+        present_dates=set(),
+        leave_dates=set(),
+        wfh_dates=set(),
     )
-    assert working_days_fraction(policy, date(2026, 12, 7), date(2026, 12, 12), set()) == 5.5
+    assert stats["working_days"] == 5.5
+    assert stats["present_days"] == 0.0
+    assert stats["absent_days"] == 5.5
+
+
+def test_tracking_start_mid_week_excludes_earlier_days():
+    mon, sat = date(2026, 12, 7), date(2026, 12, 12)
+    # Start tracking Wednesday → Wed–Sat = 1+1+1+0.5 = 3.5
+    stats = attendance_presence_stats(
+        HALF_SAT,
+        mon,
+        sat,
+        holiday_dates=set(),
+        tracking_start=date(2026, 12, 9),
+        today=date(2026, 12, 14),
+        present_dates=set(),
+    )
+    assert stats["working_days"] == 3.5
+    assert stats["absent_days"] == 3.5
+
+
+def test_today_not_counted_as_absent():
+    mon, sat = date(2026, 12, 7), date(2026, 12, 12)
+    # "Today" is Wednesday → Mon+Tue past only = 2.0 absent
+    stats = attendance_presence_stats(
+        HALF_SAT,
+        mon,
+        sat,
+        holiday_dates=set(),
+        today=date(2026, 12, 9),
+        present_dates=set(),
+    )
+    assert stats["working_days"] == 5.5
+    assert stats["absent_days"] == 2.0
+    assert stats["present_days"] == 0.0
 
 
 def test_two_sessions_sum_and_away():

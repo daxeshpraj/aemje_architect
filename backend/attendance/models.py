@@ -126,6 +126,9 @@ class AttendancePolicy(SQLModel, table=True):
     auto_leave: bool = Field(default=False)
     direct_wfh: bool = Field(default=False)
     allow_self_approval: bool = Field(default=False)
+    tracking_start_date: Optional[DateOnly] = Field(
+        default=None, sa_column=Column(Date, nullable=True)
+    )
     created_at: datetime = naive_dt(default_factory=_utcnow_naive)
     updated_at: datetime = naive_dt(default_factory=_utcnow_naive)
 
