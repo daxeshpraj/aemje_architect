@@ -87,6 +87,7 @@ const PAGE_GATE = {
   "partner-ledger": "partner-menu",
   "partner-profit-sharing": "partner-menu",
   "my-attendance": "attendance",
+  "team-approvals": "attendance",
   "attendance-live": "attendance-admin",
   "attendance-approvals": "attendance-admin",
   "attendance-reports": "attendance-admin",
@@ -465,6 +466,13 @@ function App() {
   const isAllowedPage = useMemo(() => {
     return (pageId) => {
       if (!user) return false;
+      if (pageId === "team-approvals") {
+        // Managers with direct reports (not attendance-admin / ADMIN — they use Approvals).
+        if (user.role === "ADMIN" || allowedModules.includes("attendance-admin")) return false;
+        return (
+          allowedModules.includes("attendance") && !!user.has_direct_reports
+        );
+      }
       if (user.role === "ADMIN") return true;
       if (pageId === "global-search" || pageId === "dashboard") return true;
       const gate = PAGE_GATE[pageId] || pageId;
@@ -493,6 +501,7 @@ function App() {
       { id: "attendance-menu", label: "Attendance", icon: Clock, type: "group", items: [
         { id: "my-attendance", label: "My Attendance" },
         { id: "attendance-approvals", label: "Approvals" },
+        { id: "team-approvals", label: "Team Approvals" },
         { id: "attendance-reports", label: "Reports" },
         { id: "attendance-live", label: "Live Tracker" },
         { id: "workplace-settings", label: "Workplace Settings" },
@@ -513,19 +522,27 @@ function App() {
       { id: "database-backup", label: "Database Backup", icon: Database, type: "single" },
     ];
 
-    if (user.role === "ADMIN") return items;
+    const filterSub = (sub) => {
+      if (sub.id === "team-approvals") return isAllowedPage("team-approvals");
+      if (user.role === "ADMIN" && sub.id === "team-approvals") return false;
+      if (user.role === "ADMIN") return true;
+      return isAllowedPage(sub.id);
+    };
 
     return items
       .map((item) => {
         if (item.type !== "group") return item;
         return {
           ...item,
-          items: item.items.filter((sub) => isAllowedPage(sub.id)),
+          items: item.items.filter(filterSub),
         };
       })
       .filter((item) => {
         if (item.id === "global-search" || item.id === "dashboard") return true;
-        if (item.type === "single") return isAllowedPage(item.id);
+        if (item.type === "single") {
+          if (user.role === "ADMIN") return true;
+          return isAllowedPage(item.id);
+        }
         if (item.type === "group") return item.items.length > 0;
         return false;
       });
@@ -578,7 +595,8 @@ function App() {
         <PageWrapper id="database-backup" currentPage={currentPage} allowed={isAllowedPage('database-backup')}><DatabaseBackup {...commonProps} /></PageWrapper>
         <PageWrapper id="loose-expenses" currentPage={currentPage} allowed={isAllowedPage('loose-expenses')}><LooseExpenses {...commonProps} /></PageWrapper>
         <PageWrapper id="my-attendance" currentPage={currentPage} allowed={isAllowedPage('my-attendance')}><MyAttendance {...commonProps} /></PageWrapper>
-        <PageWrapper id="attendance-approvals" currentPage={currentPage} allowed={isAllowedPage('attendance-approvals')}><Approvals {...commonProps} /></PageWrapper>
+        <PageWrapper id="attendance-approvals" currentPage={currentPage} allowed={isAllowedPage('attendance-approvals')}><Approvals {...commonProps} teamOnly={false} /></PageWrapper>
+        <PageWrapper id="team-approvals" currentPage={currentPage} allowed={isAllowedPage('team-approvals')}><Approvals {...commonProps} teamOnly /></PageWrapper>
         <PageWrapper id="attendance-reports" currentPage={currentPage} allowed={isAllowedPage('attendance-reports')}><AttendanceReports {...commonProps} /></PageWrapper>
         <PageWrapper id="attendance-live" currentPage={currentPage} allowed={isAllowedPage('attendance-live')}><LiveTracker {...commonProps} /></PageWrapper>
         <PageWrapper id="workplace-settings" currentPage={currentPage} allowed={isAllowedPage('workplace-settings')}><WorkplaceSettings {...commonProps} /></PageWrapper>

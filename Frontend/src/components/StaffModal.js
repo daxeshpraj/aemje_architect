@@ -18,11 +18,14 @@ const StaffModal = ({ staff, defaultType, onClose }) => {
     join_date: new Date().toISOString().split("T")[0],
     is_active: true,
     designation_id: "",
+    reports_to_staff_id: "",
   });
   const [designations, setDesignations] = useState([]);
+  const [staffOptions, setStaffOptions] = useState([]);
 
   useEffect(() => {
     fetchDesignations();
+    fetchStaffOptions();
   }, []);
 
   const fetchDesignations = async () => {
@@ -31,6 +34,15 @@ const StaffModal = ({ staff, defaultType, onClose }) => {
       setDesignations(res.data);
     } catch (err) {
       console.error("Failed to fetch designations");
+    }
+  };
+
+  const fetchStaffOptions = async () => {
+    try {
+      const res = await axios.get(`${API}/staff`);
+      setStaffOptions(res.data || []);
+    } catch (err) {
+      console.error("Failed to fetch staff list");
     }
   };
 
@@ -47,6 +59,7 @@ const StaffModal = ({ staff, defaultType, onClose }) => {
         is_active: staff.is_active,
         designation_id: staff.designation_id || "",
         designation: staff.designation || "",
+        reports_to_staff_id: staff.reports_to_staff_id || "",
       });
     }
   }, [staff]);
@@ -60,6 +73,7 @@ const StaffModal = ({ staff, defaultType, onClose }) => {
         join_date: new Date(formData.join_date).toISOString(),
       };
       if (payload.designation_id === "") payload.designation_id = null;
+      if (payload.reports_to_staff_id === "") payload.reports_to_staff_id = null;
       delete payload.designation;
 
       if (staff) {
@@ -71,7 +85,10 @@ const StaffModal = ({ staff, defaultType, onClose }) => {
       }
       onClose();
     } catch (error) {
-      toast.error("Failed to save staff");
+      const detail = error?.response?.data?.detail;
+      toast.error(
+        typeof detail === "string" ? detail : "Failed to save staff"
+      );
     }
   };
 
@@ -134,12 +151,29 @@ const StaffModal = ({ staff, defaultType, onClose }) => {
               <label className="block text-sm font-medium mb-1">Join Date *</label>
               <input type="date" required value={formData.join_date} onChange={(e) => setFormData({ ...formData, join_date: e.target.value })} className="w-full px-4 py-2 border rounded-lg" />
             </div>
-            <div className="flex items-center">
-              <label className="flex items-center space-x-2 mt-5">
-                <input type="checkbox" checked={formData.is_active} onChange={(e) => setFormData({ ...formData, is_active: e.target.checked })} className="w-4 h-4" />
-                <span className="text-sm font-medium">Active</span>
-              </label>
+            <div>
+              <label className="block text-sm font-medium mb-1">Reports to</label>
+              <select
+                value={formData.reports_to_staff_id}
+                onChange={(e) => setFormData({ ...formData, reports_to_staff_id: e.target.value })}
+                className="w-full px-4 py-2 border rounded-lg"
+              >
+                <option value="">None</option>
+                {staffOptions
+                  .filter((s) => s.is_active !== false && (!staff || s.id !== staff.id))
+                  .map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+              </select>
             </div>
+          </div>
+          <div className="flex items-center">
+            <label className="flex items-center space-x-2">
+              <input type="checkbox" checked={formData.is_active} onChange={(e) => setFormData({ ...formData, is_active: e.target.checked })} className="w-4 h-4" />
+              <span className="text-sm font-medium">Active</span>
+            </label>
           </div>
           <div className="flex justify-end space-x-3 pt-4">
             <button type="button" onClick={onClose} className="px-4 py-2 border rounded-lg">Cancel</button>

@@ -508,8 +508,13 @@ export default function MyAttendance() {
                       {l.half_day ? " (half)" : ""} · {l.days}d
                     </p>
                     <p className="text-xs text-gray-500 truncate">{l.reason || "—"}</p>
-                    <div className="mt-1">
+                    <div className="mt-1 flex flex-wrap items-center gap-2">
                       <StatusBadge status={l.status} />
+                      {l.status === "PENDING" && l.pending_with ? (
+                        <span className="text-[11px] text-amber-700 dark:text-amber-400">
+                          Pending with {l.pending_with === "admin" ? "admin" : l.pending_with}
+                        </span>
+                      ) : null}
                     </div>
                   </div>
                   {l.status === "PENDING" ? (
@@ -541,8 +546,13 @@ export default function MyAttendance() {
                   <div className="min-w-0">
                     <p className="text-sm font-medium">{w.date}</p>
                     <p className="text-xs text-gray-500 truncate">{w.reason || "—"}</p>
-                    <div className="mt-1">
+                    <div className="mt-1 flex flex-wrap items-center gap-2">
                       <StatusBadge status={w.status} />
+                      {w.status === "PENDING" && w.pending_with ? (
+                        <span className="text-[11px] text-amber-700 dark:text-amber-400">
+                          Pending with {w.pending_with === "admin" ? "admin" : w.pending_with}
+                        </span>
+                      ) : null}
                     </div>
                   </div>
                   {w.status === "PENDING" ? (

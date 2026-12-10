@@ -142,9 +142,10 @@ function DecisionCells({ row }) {
   );
 }
 
-export default function AttendanceApprovals() {
+export default function AttendanceApprovals({ teamOnly = false }) {
   const currentUser = useMemo(() => readCurrentUser(), []);
   const myStaffId = currentUser?.linked_staff_id || null;
+  const isAdminApprover = !teamOnly;
 
   const [summary, setSummary] = useState(null);
   const [policy, setPolicy] = useState(null);
@@ -183,8 +184,8 @@ export default function AttendanceApprovals() {
   );
 
   const canDecide = useCallback(
-    (row) => allowSelfApproval || !isOwn(row),
-    [allowSelfApproval, isOwn]
+    (row) => (isAdminApprover && allowSelfApproval) || !isOwn(row),
+    [isAdminApprover, allowSelfApproval, isOwn]
   );
 
   const filteredStaff = useMemo(() => {
@@ -234,15 +235,16 @@ export default function AttendanceApprovals() {
 
   useEffect(() => {
     loadPolicy();
+    const staffUrl = teamOnly ? `${API}/attendance/my-team` : `${API}/staff`;
     axios
-      .get(`${API}/staff`)
+      .get(staffUrl)
       .then((r) => setStaffList(r.data || []))
       .catch(() => {});
     axios
       .get(`${API}/attendance/leave-types`, { params: { active_only: true } })
       .then((r) => setLeaveTypes(r.data || []))
       .catch(() => {});
-  }, [loadPolicy]);
+  }, [loadPolicy, teamOnly]);
 
   useEffect(() => {
     loadSummary();
@@ -394,7 +396,11 @@ export default function AttendanceApprovals() {
   };
 
   const tiles = [
-    { label: "Total Employees", value: summary?.total_employees ?? "—", icon: Users },
+    {
+      label: teamOnly ? "Team size" : "Total Employees",
+      value: summary?.total_employees ?? "—",
+      icon: Users,
+    },
     { label: "Checked In", value: summary?.checked_in ?? "—", icon: Check },
     { label: "On Leave", value: summary?.on_leave ?? "—", icon: Plane },
     { label: "WFH", value: summary?.wfh ?? "—", icon: Home },
@@ -458,14 +464,22 @@ export default function AttendanceApprovals() {
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold text-gray-900 dark:text-white">Approvals</h1>
-          <p className="text-sm text-gray-500 mt-1">Leave, WFH, and checkout decisions</p>
+          <h1 className="text-2xl font-bold text-gray-900 dark:text-white">
+            {teamOnly ? "Team Approvals" : "Approvals"}
+          </h1>
+          <p className="text-sm text-gray-500 mt-1">
+            {teamOnly
+              ? "Leave, WFH, and checkout for your direct reports"
+              : "Leave, WFH, and checkout decisions"}
+          </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button variant="outline" onClick={() => setLeaveOpen(true)}>
-            <Plus className="w-4 h-4 mr-2" />
-            Apply Leave for Employee
-          </Button>
+          {isAdminApprover ? (
+            <Button variant="outline" onClick={() => setLeaveOpen(true)}>
+              <Plus className="w-4 h-4 mr-2" />
+              Apply Leave for Employee
+            </Button>
+          ) : null}
           <button
             type="button"
             onClick={refreshAll}

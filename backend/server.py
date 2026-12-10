@@ -716,6 +716,9 @@ class Staff(SQLModel, table=True):
     monthly_salary: Optional[float] = None
     join_date: datetime = naive_dt()
     is_active: bool = True
+    reports_to_staff_id: Optional[str] = Field(
+        default=None, foreign_key="staff.id", index=True
+    )
     created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 class StaffTransaction(SQLModel, table=True):
@@ -1613,9 +1616,37 @@ async def delete_service_expense(expense_id: str, session: AsyncSession = Depend
     return {"message": "Expense deleted successfully"}
 
 # Staff Routes
+async def _validate_reports_to(
+    session: AsyncSession, staff_id: Optional[str], reports_to_staff_id: Optional[str]
+) -> None:
+    """Reject self-reference and cycles in the reports_to chain."""
+    if not reports_to_staff_id:
+        return
+    if staff_id and reports_to_staff_id == staff_id:
+        raise HTTPException(status_code=400, detail="Staff cannot report to themselves")
+    manager = await session.get(Staff, reports_to_staff_id)
+    if manager is None:
+        raise HTTPException(status_code=400, detail="reports_to_staff_id not found")
+    # Walk up the chain; if we reach staff_id, it's a cycle.
+    seen = {staff_id} if staff_id else set()
+    cursor = reports_to_staff_id
+    while cursor:
+        if cursor in seen:
+            raise HTTPException(
+                status_code=400,
+                detail="reports_to_staff_id would create a reporting cycle",
+            )
+        seen.add(cursor)
+        row = await session.get(Staff, cursor)
+        if row is None:
+            break
+        cursor = row.reports_to_staff_id
+
+
 @api_router.post("/staff", dependencies=[Depends(require_any_module("staff-menu", "partner-menu"))])
 async def create_staff(input: Staff, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     input.join_date = normalize_dt(input.join_date)
+    await _validate_reports_to(session, input.id, input.reports_to_staff_id)
     session.add(input)
     await session.commit()
     await session.refresh(input)
@@ -1656,6 +1687,9 @@ async def update_staff(staff_id: str, input: Staff, session: AsyncSession = Depe
         raise HTTPException(status_code=404, detail="Staff not found")
     
     update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    reports_to = update_data.get("reports_to_staff_id", staff.reports_to_staff_id)
+    if "reports_to_staff_id" in update_data:
+        await _validate_reports_to(session, staff_id, reports_to)
     for key, value in update_data.items():
         if key == "join_date":
             value = normalize_dt(value)
@@ -3005,6 +3039,15 @@ async def login(input: LoginInput, session: AsyncSession = Depends(get_session))
     
     logger.info(f"Login successful for user: {input.username}, role: {user.role}")
     access_token = create_access_token(data={"sub": user.username, "role": user.role})
+    has_reports = False
+    if user.linked_staff_id:
+        has_reports = (
+            await session.execute(
+                select(Staff.id)
+                .where(Staff.reports_to_staff_id == user.linked_staff_id)
+                .limit(1)
+            )
+        ).scalar_one_or_none() is not None
     return {
         "access_token": access_token, 
         "token_type": "bearer", 
@@ -3014,19 +3057,33 @@ async def login(input: LoginInput, session: AsyncSession = Depends(get_session))
             "full_name": user.full_name, 
             "role": user.role,
             "profile_image": user.profile_image,
-            "linked_staff_id": user.linked_staff_id
+            "linked_staff_id": user.linked_staff_id,
+            "has_direct_reports": has_reports,
         }
     }
 
 @api_router.get("/auth/me")
-async def get_me(current_user: User = Depends(get_current_user)):
+async def get_me(
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    has_reports = False
+    if current_user.linked_staff_id:
+        has_reports = (
+            await session.execute(
+                select(Staff.id)
+                .where(Staff.reports_to_staff_id == current_user.linked_staff_id)
+                .limit(1)
+            )
+        ).scalar_one_or_none() is not None
     return {
         "id": current_user.id,
         "username": current_user.username,
         "full_name": current_user.full_name,
         "role": current_user.role,
         "profile_image": current_user.profile_image,
-        "linked_staff_id": current_user.linked_staff_id
+        "linked_staff_id": current_user.linked_staff_id,
+        "has_direct_reports": has_reports,
     }
 
 

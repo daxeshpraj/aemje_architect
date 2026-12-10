@@ -162,6 +162,13 @@ class AttendanceDay(SQLModel, table=True):
         default=None,
         sa_column=Column(attendancerequeststatus_enum, nullable=True),
     )
+    checkout_decided_by: Optional[str] = Field(
+        default=None, foreign_key="user.id"
+    )
+    checkout_decided_at: Optional[datetime] = naive_dt(default=None)
+    checkout_decision_comment: Optional[str] = Field(
+        default=None, sa_column=Column(Text, nullable=True)
+    )
     notes: Optional[str] = None
     created_at: datetime = naive_dt(default_factory=_utcnow_naive)
     updated_at: datetime = naive_dt(default_factory=_utcnow_naive)

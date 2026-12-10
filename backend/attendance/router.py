@@ -112,16 +112,61 @@ def _require_linked_staff(user) -> str:
     return staff_id
 
 
-def _assert_can_decide(policy: AttendancePolicy, current_user, staff_id: str) -> None:
-    """Block self-approval unless policy.allow_self_approval is enabled."""
-    if getattr(policy, "allow_self_approval", False):
-        return
+async def _is_attendance_admin(session: AsyncSession, user) -> bool:
+    return await user_has_module(session, user, "attendance-admin")
+
+
+async def _direct_report_ids(session: AsyncSession, manager_staff_id: str) -> List[str]:
+    from server import Staff
+
+    result = await session.execute(
+        select(Staff.id).where(Staff.reports_to_staff_id == manager_staff_id)
+    )
+    return [row[0] for row in result.all()]
+
+
+async def _assert_can_decide(
+    session: AsyncSession,
+    policy: AttendancePolicy,
+    current_user,
+    staff_id: str,
+) -> None:
+    """Admin or reporting manager may decide; own requests blocked unless
+    allow_self_approval and the actor is attendance-admin."""
+    from server import Staff
+
     linked = getattr(current_user, "linked_staff_id", None)
+    is_admin = await _is_attendance_admin(session, current_user)
+
     if linked and linked == staff_id:
+        if is_admin and getattr(policy, "allow_self_approval", False):
+            return
         raise HTTPException(
             status_code=403,
             detail="You can't approve your own request",
         )
+
+    if is_admin:
+        return
+
+    if not linked:
+        raise HTTPException(status_code=403, detail="Not enough permissions")
+
+    staff = await session.get(Staff, staff_id)
+    if staff is None or staff.reports_to_staff_id != linked:
+        raise HTTPException(status_code=403, detail="Not enough permissions")
+
+
+async def _pending_with_label(session: AsyncSession, staff_id: str) -> str:
+    """Who should approve this staff member's pending request."""
+    from server import Staff
+
+    staff = await session.get(Staff, staff_id)
+    if staff and staff.reports_to_staff_id:
+        mgr = await session.get(Staff, staff.reports_to_staff_id)
+        if mgr:
+            return mgr.name
+    return "admin"
 
 
 async def _staff_name_map(session: AsyncSession, staff_ids: Set[str]) -> dict:
@@ -173,18 +218,6 @@ async def _user_display_names(session: AsyncSession, user_ids: Set[str]) -> dict
     for u in result.scalars().all():
         out[u.id] = (u.full_name or u.username or u.id).strip()
     return out
-
-
-def _parse_checkout_decision_comment(notes: Optional[str]) -> Optional[str]:
-    if not notes:
-        return None
-    for line in reversed(str(notes).splitlines()):
-        s = line.strip()
-        for prefix in ("[checkout deny]", "[checkout approve]"):
-            if s.lower().startswith(prefix):
-                rest = s[len(prefix) :].strip()
-                return rest or None
-    return None
 
 
 def _day_out(row: AttendanceDay) -> AttendanceDayOut:
@@ -884,12 +917,19 @@ async def my_leaves(
     current_user=Depends(get_current_user),
 ):
     staff_id = _require_linked_staff(current_user)
+    pending_with = await _pending_with_label(session, staff_id)
     result = await session.execute(
         select(LeaveRequest)
         .where(LeaveRequest.staff_id == staff_id)
         .order_by(LeaveRequest.start_date.desc(), LeaveRequest.created_at.desc())
     )
-    return [_leave_out(r) for r in result.scalars().all()]
+    out = []
+    for r in result.scalars().all():
+        item = _leave_out(r)
+        if r.status == RequestStatus.PENDING:
+            item.pending_with = pending_with
+        out.append(item)
+    return out
 
 
 @router.delete("/leaves/{leave_id}", dependencies=[_employee])
@@ -915,12 +955,19 @@ async def my_wfh(
     current_user=Depends(get_current_user),
 ):
     staff_id = _require_linked_staff(current_user)
+    pending_with = await _pending_with_label(session, staff_id)
     result = await session.execute(
         select(WfhRequest)
         .where(WfhRequest.staff_id == staff_id)
         .order_by(WfhRequest.work_date.desc(), WfhRequest.created_at.desc())
     )
-    return [_wfh_out(r) for r in result.scalars().all()]
+    out = []
+    for r in result.scalars().all():
+        item = _wfh_out(r)
+        if r.status == RequestStatus.PENDING:
+            item.pending_with = pending_with
+        out.append(item)
+    return out
 
 
 @router.delete("/wfh/{wfh_id}", dependencies=[_employee])
@@ -1072,7 +1119,7 @@ async def leave_on_behalf(
     return _leave_out(row)
 
 
-@router.get("/approvals", dependencies=[_admin])
+@router.get("/approvals", dependencies=[_attendance_user])
 async def list_approvals(
     type: str = Query(..., pattern="^(leave|wfh|checkout)$"),
     user_id: Optional[str] = Query(default=None),
@@ -1082,6 +1129,7 @@ async def list_approvals(
         description="ALL | PENDING | APPROVED | DENIED (case-insensitive)",
     ),
     session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
 ):
     # Parse status as plain text first — never feed "ALL" into RequestStatus.
     status_key = str(status or "PENDING").strip().upper()
@@ -1095,6 +1143,16 @@ async def list_approvals(
         None if status_key == "ALL" else RequestStatus(status_key)
     )
 
+    is_admin = await _is_attendance_admin(session, current_user)
+    team_ids: Optional[List[str]] = None
+    if not is_admin:
+        linked = getattr(current_user, "linked_staff_id", None)
+        if not linked:
+            return []
+        team_ids = await _direct_report_ids(session, linked)
+        if not team_ids:
+            return []
+
     filter_staff_id: Optional[str] = staff_id
     if filter_staff_id is None and user_id:
         from server import User
@@ -1106,14 +1164,27 @@ async def list_approvals(
         if not filter_staff_id:
             return []
 
+    if team_ids is not None:
+        if filter_staff_id and filter_staff_id not in team_ids:
+            return []
+        if filter_staff_id is None:
+            # Restrict to direct reports
+            pass
+
+    def _scope_staff(stmt, column):
+        if filter_staff_id:
+            return stmt.where(column == filter_staff_id)
+        if team_ids is not None:
+            return stmt.where(column.in_(team_ids))
+        return stmt
+
     if type == "checkout":
         stmt = select(AttendanceDay).where(
             AttendanceDay.checkout_approval_status.is_not(None)
         )
         if status_enum is not None:
             stmt = stmt.where(AttendanceDay.checkout_approval_status == status_enum)
-        if filter_staff_id:
-            stmt = stmt.where(AttendanceDay.staff_id == filter_staff_id)
+        stmt = _scope_staff(stmt, AttendanceDay.staff_id)
         stmt = stmt.order_by(
             AttendanceDay.updated_at.desc(),
             AttendanceDay.created_at.desc(),
@@ -1121,6 +1192,9 @@ async def list_approvals(
         result = await session.execute(stmt)
         rows = list(result.scalars().all())
         names = await _staff_name_map(session, {r.staff_id for r in rows})
+        requesters = await _requester_user_ids(session, {r.staff_id for r in rows})
+        decider_ids = {r.checkout_decided_by for r in rows if r.checkout_decided_by}
+        user_names = await _user_display_names(session, decider_ids)
         out = []
         for r in rows:
             item = CheckoutApprovalOut.model_validate(r)
@@ -1132,15 +1206,17 @@ async def list_approvals(
                 else str(r.checkout_approval_status)
             )
             data["status"] = st
-            decided = st in ("APPROVED", "DENIED")
-            data["decided_by"] = None
-            data["decided_by_name"] = None
-            data["decided_by_label"] = None
-            data["is_self_approved"] = None
-            data["decided_at"] = r.updated_at.isoformat() if decided and r.updated_at else None
-            data["decision_comment"] = (
-                _parse_checkout_decision_comment(r.notes) if decided else None
+            is_self, by_name, label = _decision_meta(
+                r.checkout_decided_by, requesters.get(r.staff_id), user_names
             )
+            data["decided_by"] = r.checkout_decided_by
+            data["decided_by_name"] = by_name
+            data["decided_by_label"] = label
+            data["is_self_approved"] = is_self
+            data["decided_at"] = (
+                r.checkout_decided_at.isoformat() if r.checkout_decided_at else None
+            )
+            data["decision_comment"] = r.checkout_decision_comment
             out.append(data)
         return out
 
@@ -1148,8 +1224,7 @@ async def list_approvals(
         stmt = select(LeaveRequest)
         if status_enum is not None:
             stmt = stmt.where(LeaveRequest.status == status_enum)
-        if filter_staff_id:
-            stmt = stmt.where(LeaveRequest.staff_id == filter_staff_id)
+        stmt = _scope_staff(stmt, LeaveRequest.staff_id)
         stmt = stmt.order_by(LeaveRequest.created_at.desc())
         result = await session.execute(stmt)
         rows = list(result.scalars().all())
@@ -1180,8 +1255,7 @@ async def list_approvals(
     stmt = select(WfhRequest)
     if status_enum is not None:
         stmt = stmt.where(WfhRequest.status == status_enum)
-    if filter_staff_id:
-        stmt = stmt.where(WfhRequest.staff_id == filter_staff_id)
+    stmt = _scope_staff(stmt, WfhRequest.staff_id)
     stmt = stmt.order_by(WfhRequest.created_at.desc())
     result = await session.execute(stmt)
     rows = list(result.scalars().all())
@@ -1204,7 +1278,7 @@ async def list_approvals(
     return out
 
 
-@router.post("/approvals/{req_type}/{req_id}/approve", dependencies=[_admin])
+@router.post("/approvals/{req_type}/{req_id}/approve", dependencies=[_attendance_user])
 async def approve_request(
     req_type: str,
     req_id: str,
@@ -1227,11 +1301,11 @@ async def approve_request(
             raise HTTPException(
                 status_code=400, detail="Only PENDING checkout approvals can be approved"
             )
-        _assert_can_decide(policy, current_user, row.staff_id)
+        await _assert_can_decide(session, policy, current_user, row.staff_id)
         row.checkout_approval_status = RequestStatus.APPROVED
-        if comment:
-            note = (row.notes or "").strip()
-            row.notes = f"{note}\n[checkout approve] {comment}".strip() if note else f"[checkout approve] {comment}"
+        row.checkout_decided_by = current_user.id
+        row.checkout_decided_at = now
+        row.checkout_decision_comment = comment
         _touch(row)
         session.add(row)
         await session.commit()
@@ -1244,7 +1318,7 @@ async def approve_request(
             raise HTTPException(status_code=404, detail="Leave request not found")
         if row.status != RequestStatus.PENDING:
             raise HTTPException(status_code=400, detail="Only PENDING requests can be approved")
-        _assert_can_decide(policy, current_user, row.staff_id)
+        await _assert_can_decide(session, policy, current_user, row.staff_id)
         row.status = RequestStatus.APPROVED
         row.decided_by = current_user.id
         row.decided_at = now
@@ -1261,7 +1335,7 @@ async def approve_request(
         raise HTTPException(status_code=404, detail="WFH request not found")
     if row.status != RequestStatus.PENDING:
         raise HTTPException(status_code=400, detail="Only PENDING requests can be approved")
-    _assert_can_decide(policy, current_user, row.staff_id)
+    await _assert_can_decide(session, policy, current_user, row.staff_id)
     row.status = RequestStatus.APPROVED
     row.decided_by = current_user.id
     row.decided_at = now
@@ -1273,7 +1347,7 @@ async def approve_request(
     return _wfh_out(row)
 
 
-@router.post("/approvals/{req_type}/{req_id}/deny", dependencies=[_admin])
+@router.post("/approvals/{req_type}/{req_id}/deny", dependencies=[_attendance_user])
 async def deny_request(
     req_type: str,
     req_id: str,
@@ -1296,11 +1370,11 @@ async def deny_request(
             raise HTTPException(
                 status_code=400, detail="Only PENDING checkout approvals can be denied"
             )
-        _assert_can_decide(policy, current_user, row.staff_id)
+        await _assert_can_decide(session, policy, current_user, row.staff_id)
         row.checkout_approval_status = RequestStatus.DENIED
-        if comment:
-            note = (row.notes or "").strip()
-            row.notes = f"{note}\n[checkout deny] {comment}".strip() if note else f"[checkout deny] {comment}"
+        row.checkout_decided_by = current_user.id
+        row.checkout_decided_at = now
+        row.checkout_decision_comment = comment
         _touch(row)
         session.add(row)
         await session.commit()
@@ -1313,7 +1387,7 @@ async def deny_request(
             raise HTTPException(status_code=404, detail="Leave request not found")
         if row.status != RequestStatus.PENDING:
             raise HTTPException(status_code=400, detail="Only PENDING requests can be denied")
-        _assert_can_decide(policy, current_user, row.staff_id)
+        await _assert_can_decide(session, policy, current_user, row.staff_id)
         row.status = RequestStatus.DENIED
         row.decided_by = current_user.id
         row.decided_at = now
@@ -1329,7 +1403,7 @@ async def deny_request(
         raise HTTPException(status_code=404, detail="WFH request not found")
     if row.status != RequestStatus.PENDING:
         raise HTTPException(status_code=400, detail="Only PENDING requests can be denied")
-    _assert_can_decide(policy, current_user, row.staff_id)
+    await _assert_can_decide(session, policy, current_user, row.staff_id)
     row.status = RequestStatus.DENIED
     row.decided_by = current_user.id
     row.decided_at = now
@@ -1341,49 +1415,83 @@ async def deny_request(
     return _wfh_out(row)
 
 
-@router.get("/today-summary", response_model=TodaySummaryOut, dependencies=[_admin])
-async def today_summary(session: AsyncSession = Depends(get_session)):
+@router.get("/my-team", dependencies=[_attendance_user])
+async def my_team(
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+):
+    """Direct reports for the current user's linked staff (Tasks / Live Tracker)."""
+    from server import Staff
+
+    linked = getattr(current_user, "linked_staff_id", None)
+    if not linked:
+        return []
+    result = await session.execute(
+        select(Staff)
+        .where(Staff.reports_to_staff_id == linked, Staff.is_active.is_(True))
+        .order_by(Staff.name)
+    )
+    return [
+        {"id": s.id, "name": s.name, "staff_type": s.staff_type, "is_active": s.is_active}
+        for s in result.scalars().all()
+    ]
+
+
+@router.get("/today-summary", response_model=TodaySummaryOut, dependencies=[_attendance_user])
+async def today_summary(
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+):
     from server import Staff
 
     day = today_ist()
+    is_admin = await _is_attendance_admin(session, current_user)
+    team_ids: Optional[List[str]] = None
+    if not is_admin:
+        linked = getattr(current_user, "linked_staff_id", None)
+        if not linked:
+            return TodaySummaryOut(total_employees=0, checked_in=0, on_leave=0, wfh=0)
+        team_ids = await _direct_report_ids(session, linked)
+        if not team_ids:
+            return TodaySummaryOut(total_employees=0, checked_in=0, on_leave=0, wfh=0)
 
-    total = (
-        await session.execute(
-            select(func.count()).select_from(Staff).where(Staff.is_active.is_(True))
-        )
-    ).scalar() or 0
+    staff_stmt = select(func.count()).select_from(Staff).where(Staff.is_active.is_(True))
+    if team_ids is not None:
+        staff_stmt = staff_stmt.where(Staff.id.in_(team_ids))
+    total = (await session.execute(staff_stmt)).scalar() or 0
 
-    checked_in = (
-        await session.execute(
-            select(func.count())
-            .select_from(AttendanceDay)
-            .where(
-                AttendanceDay.work_date == day,
-                AttendanceDay.check_in_at.is_not(None),
-            )
+    checked_stmt = (
+        select(func.count())
+        .select_from(AttendanceDay)
+        .where(
+            AttendanceDay.work_date == day,
+            AttendanceDay.check_in_at.is_not(None),
         )
-    ).scalar() or 0
+    )
+    if team_ids is not None:
+        checked_stmt = checked_stmt.where(AttendanceDay.staff_id.in_(team_ids))
+    checked_in = (await session.execute(checked_stmt)).scalar() or 0
 
-    on_leave = (
-        await session.execute(
-            select(func.count(func.distinct(LeaveRequest.staff_id))).where(
-                LeaveRequest.status == RequestStatus.APPROVED,
-                LeaveRequest.start_date <= day,
-                LeaveRequest.end_date >= day,
-            )
-        )
-    ).scalar() or 0
+    leave_stmt = select(func.count(func.distinct(LeaveRequest.staff_id))).where(
+        LeaveRequest.status == RequestStatus.APPROVED,
+        LeaveRequest.start_date <= day,
+        LeaveRequest.end_date >= day,
+    )
+    if team_ids is not None:
+        leave_stmt = leave_stmt.where(LeaveRequest.staff_id.in_(team_ids))
+    on_leave = (await session.execute(leave_stmt)).scalar() or 0
 
-    wfh = (
-        await session.execute(
-            select(func.count())
-            .select_from(WfhRequest)
-            .where(
-                WfhRequest.work_date == day,
-                WfhRequest.status == RequestStatus.APPROVED,
-            )
+    wfh_stmt = (
+        select(func.count())
+        .select_from(WfhRequest)
+        .where(
+            WfhRequest.work_date == day,
+            WfhRequest.status == RequestStatus.APPROVED,
         )
-    ).scalar() or 0
+    )
+    if team_ids is not None:
+        wfh_stmt = wfh_stmt.where(WfhRequest.staff_id.in_(team_ids))
+    wfh = (await session.execute(wfh_stmt)).scalar() or 0
 
     return TodaySummaryOut(
         total_employees=int(total),

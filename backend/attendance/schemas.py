@@ -264,6 +264,8 @@ class LeaveRequestOut(BaseModel):
     leave_type_name: Optional[str] = None
     is_self_approved: Optional[bool] = None
     decided_by_label: Optional[str] = None
+    decided_by_name: Optional[str] = None
+    pending_with: Optional[str] = None
 
 
 class WfhRequestCreate(BaseModel):
@@ -288,6 +290,8 @@ class WfhRequestOut(BaseModel):
     staff_name: Optional[str] = None
     is_self_approved: Optional[bool] = None
     decided_by_label: Optional[str] = None
+    decided_by_name: Optional[str] = None
+    pending_with: Optional[str] = None
 
 
 class CheckoutApprovalOut(BaseModel):
@@ -304,11 +308,21 @@ class CheckoutApprovalOut(BaseModel):
     office_location_id: Optional[str] = None
     worked_hours: Optional[float] = None
     notes: Optional[str] = None
+    decided_by: Optional[str] = Field(
+        default=None, validation_alias="checkout_decided_by"
+    )
+    decided_at: Optional[datetime] = Field(
+        default=None, validation_alias="checkout_decided_at"
+    )
+    decision_comment: Optional[str] = Field(
+        default=None, validation_alias="checkout_decision_comment"
+    )
     created_at: datetime
     updated_at: datetime
     staff_name: Optional[str] = None
     is_self_approved: Optional[bool] = None
     decided_by_label: Optional[str] = None
+    decided_by_name: Optional[str] = None
 
 
 class LeaveBalanceOut(BaseModel):
