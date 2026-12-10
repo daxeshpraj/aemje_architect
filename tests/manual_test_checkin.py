@@ -1,6 +1,7 @@
 """
 Manual smoke tests for attendance check-in / check-out.
-Never prints tokens or passwords. Creates a temp office location; cleans up all test rows.
+Never prints tokens or passwords. Creates a temp office location; cleans up test-created rows only.
+If staff already has attendance for today, skip punch steps (PASS) and never delete that row.
 No field visits.
 """
 from __future__ import annotations
@@ -88,16 +89,35 @@ def main() -> int:
     results: list[tuple[str, str, str, str]] = []
     location_id: str | None = None
     day_id: str | None = None
+    created_day_id: str | None = None  # only delete attendance we created this run
     policy_before: dict | None = None
+    SKIP_MSG = "SKIP (already checked in today)"
 
     def record(check: str, expected: str, got: str, ok: bool) -> None:
         results.append((check, expected, got, "PASS" if ok else "FAIL"))
+
+    def skip_check(check: str) -> None:
+        record(check, SKIP_MSG, SKIP_MSG, True)
 
     try:
         r = requests.get(f"{BASE}/api/attendance/policy", headers=admin_h, timeout=30)
         if r.status_code != 200:
             raise SystemExit(f"GET policy failed HTTP {r.status_code}")
         policy_before = r.json()
+
+        # Detect real attendance for today — never punch over or delete it.
+        r_today = requests.get(f"{BASE}/api/attendance/today", headers=punch_h, timeout=30)
+        today_body = r_today.json() if r_today.status_code == 200 else None
+        already_checked_in = bool(
+            isinstance(today_body, dict) and (today_body.get("check_in_at") or today_body.get("id"))
+        )
+        if already_checked_in:
+            record(
+                f"{punch_label} already has attendance today",
+                SKIP_MSG,
+                str(today_body.get("id")),
+                True,
+            )
 
         # Force selfie required for this test run.
         r = requests.put(
@@ -125,156 +145,173 @@ def main() -> int:
             raise SystemExit("Cannot continue without test location")
         location_id = r.json()["id"]
 
-        # Selfie required — missing selfie
-        r = requests.post(
-            f"{BASE}/api/attendance/check-in",
-            headers=punch_h,
-            json={
-                "office_location_id": location_id,
-                "latitude": OFFICE_LAT,
-                "longitude": OFFICE_LNG,
-            },
-            timeout=30,
-        )
-        record(f"{punch_label} check-in without selfie", "400", str(r.status_code), r.status_code == 400)
+        if already_checked_in:
+            skip_check(f"{punch_label} check-in without selfie")
+            skip_check(f"{punch_label} check-in outside geofence")
+            skip_check("outside response includes distance_m")
+            skip_check(f"{punch_label} check-in inside geofence")
+            skip_check("check-in status PRESENT")
+            skip_check(f"{punch_label} GET /attendance/today")
+            skip_check("today has check_in_at")
+            skip_check(f"{punch_label} double check-in")
+            skip_check(f"{punch_label} check-out")
+            skip_check("check-out worked_minutes present")
+            skip_check("check-out punctuality set")
+            skip_check("short shift marked UNDERTIME")
+            skip_check(f"{punch_label} GET /attendance/my")
+            skip_check("my range includes today row")
+        else:
+            # Selfie required — missing selfie
+            r = requests.post(
+                f"{BASE}/api/attendance/check-in",
+                headers=punch_h,
+                json={
+                    "office_location_id": location_id,
+                    "latitude": OFFICE_LAT,
+                    "longitude": OFFICE_LNG,
+                },
+                timeout=30,
+            )
+            record(f"{punch_label} check-in without selfie", "400", str(r.status_code), r.status_code == 400)
 
-        # Outside geofence
-        r = requests.post(
-            f"{BASE}/api/attendance/check-in",
-            headers=punch_h,
-            json={
-                "office_location_id": location_id,
-                "latitude": OUTSIDE_LAT,
-                "longitude": OUTSIDE_LNG,
-                "selfie_url": "/uploads/selfies/test-checkin.png",
-            },
-            timeout=30,
-        )
-        outside_ok = r.status_code == 403
-        record(f"{punch_label} check-in outside geofence", "403", str(r.status_code), outside_ok)
-        if outside_ok:
-            detail = r.json().get("detail") or {}
-            if isinstance(detail, dict):
-                dist = detail.get("distance_m")
+            # Outside geofence
+            r = requests.post(
+                f"{BASE}/api/attendance/check-in",
+                headers=punch_h,
+                json={
+                    "office_location_id": location_id,
+                    "latitude": OUTSIDE_LAT,
+                    "longitude": OUTSIDE_LNG,
+                    "selfie_url": "/uploads/selfies/test-checkin.png",
+                },
+                timeout=30,
+            )
+            outside_ok = r.status_code == 403
+            record(f"{punch_label} check-in outside geofence", "403", str(r.status_code), outside_ok)
+            if outside_ok:
+                detail = r.json().get("detail") or {}
+                if isinstance(detail, dict):
+                    dist = detail.get("distance_m")
+                    record(
+                        "outside response includes distance_m",
+                        "present",
+                        str(dist),
+                        dist is not None and float(dist) > GEOFENCE_M,
+                    )
+                else:
+                    record("outside response includes distance_m", "dict detail", str(type(detail)), False)
+
+            # Inside geofence OK
+            r = requests.post(
+                f"{BASE}/api/attendance/check-in",
+                headers=punch_h,
+                json={
+                    "office_location_id": location_id,
+                    "latitude": OFFICE_LAT,
+                    "longitude": OFFICE_LNG,
+                    "selfie_url": "/uploads/selfies/test-checkin.png",
+                },
+                timeout=30,
+            )
+            record(f"{punch_label} check-in inside geofence", "200", str(r.status_code), r.status_code == 200)
+            if r.status_code == 200:
+                day_id = r.json().get("id")
+                created_day_id = day_id
                 record(
-                    "outside response includes distance_m",
+                    "check-in status PRESENT",
+                    "PRESENT",
+                    str(r.json().get("status")),
+                    r.json().get("status") == "PRESENT",
+                )
+
+            # GET /attendance/today after check-in
+            r = requests.get(f"{BASE}/api/attendance/today", headers=punch_h, timeout=30)
+            record(f"{punch_label} GET /attendance/today", "200", str(r.status_code), r.status_code == 200)
+            if r.status_code == 200 and r.json():
+                record(
+                    "today has check_in_at",
                     "present",
-                    str(dist),
-                    dist is not None and float(dist) > GEOFENCE_M,
+                    str(r.json().get("check_in_at")),
+                    bool(r.json().get("check_in_at")),
                 )
-            else:
-                record("outside response includes distance_m", "dict detail", str(type(detail)), False)
 
-        # Inside geofence OK
-        r = requests.post(
-            f"{BASE}/api/attendance/check-in",
-            headers=punch_h,
-            json={
-                "office_location_id": location_id,
-                "latitude": OFFICE_LAT,
-                "longitude": OFFICE_LNG,
-                "selfie_url": "/uploads/selfies/test-checkin.png",
-            },
-            timeout=30,
-        )
-        record(f"{punch_label} check-in inside geofence", "200", str(r.status_code), r.status_code == 200)
-        if r.status_code == 200:
-            day_id = r.json().get("id")
-            record(
-                "check-in status PRESENT",
-                "PRESENT",
-                str(r.json().get("status")),
-                r.json().get("status") == "PRESENT",
+            # Double check-in refused
+            r = requests.post(
+                f"{BASE}/api/attendance/check-in",
+                headers=punch_h,
+                json={
+                    "office_location_id": location_id,
+                    "latitude": OFFICE_LAT,
+                    "longitude": OFFICE_LNG,
+                    "selfie_url": "/uploads/selfies/test-checkin.png",
+                },
+                timeout=30,
             )
+            record(f"{punch_label} double check-in", "400", str(r.status_code), r.status_code == 400)
 
-        # GET /attendance/today after check-in
-        r = requests.get(f"{BASE}/api/attendance/today", headers=punch_h, timeout=30)
-        record(f"{punch_label} GET /attendance/today", "200", str(r.status_code), r.status_code == 200)
-        if r.status_code == 200 and r.json():
-            record(
-                "today has check_in_at",
-                "present",
-                str(r.json().get("check_in_at")),
-                bool(r.json().get("check_in_at")),
+            # Check-out
+            r = requests.post(
+                f"{BASE}/api/attendance/check-out",
+                headers=punch_h,
+                json={
+                    "latitude": OFFICE_LAT,
+                    "longitude": OFFICE_LNG,
+                    "selfie_url": "/uploads/selfies/test-checkout.png",
+                },
+                timeout=30,
             )
-
-        # Double check-in refused
-        r = requests.post(
-            f"{BASE}/api/attendance/check-in",
-            headers=punch_h,
-            json={
-                "office_location_id": location_id,
-                "latitude": OFFICE_LAT,
-                "longitude": OFFICE_LNG,
-                "selfie_url": "/uploads/selfies/test-checkin.png",
-            },
-            timeout=30,
-        )
-        record(f"{punch_label} double check-in", "400", str(r.status_code), r.status_code == 400)
-
-        # Check-out
-        r = requests.post(
-            f"{BASE}/api/attendance/check-out",
-            headers=punch_h,
-            json={
-                "latitude": OFFICE_LAT,
-                "longitude": OFFICE_LNG,
-                "selfie_url": "/uploads/selfies/test-checkout.png",
-            },
-            timeout=30,
-        )
-        record(f"{punch_label} check-out", "200", str(r.status_code), r.status_code == 200)
-        if r.status_code == 200:
-            body = r.json()
-            wm = body.get("worked_minutes")
-            punct = body.get("punctuality")
-            record(
-                "check-out worked_minutes present",
-                "number",
-                str(wm),
-                isinstance(wm, (int, float)),
-            )
-            record(
-                "check-out punctuality set",
-                "ON_TIME|UNDERTIME|OVERTIME",
-                str(punct),
-                punct in {"ON_TIME", "UNDERTIME", "OVERTIME"},
-            )
-            # Near-zero shift should be undertime vs 8h std.
-            if isinstance(wm, (int, float)):
+            record(f"{punch_label} check-out", "200", str(r.status_code), r.status_code == 200)
+            if r.status_code == 200:
+                body = r.json()
+                wm = body.get("worked_minutes")
+                punct = body.get("punctuality")
                 record(
-                    "short shift marked UNDERTIME",
-                    "UNDERTIME",
-                    str(punct),
-                    punct == "UNDERTIME",
+                    "check-out worked_minutes present",
+                    "number",
+                    str(wm),
+                    isinstance(wm, (int, float)),
                 )
+                record(
+                    "check-out punctuality set",
+                    "ON_TIME|UNDERTIME|OVERTIME",
+                    str(punct),
+                    punct in {"ON_TIME", "UNDERTIME", "OVERTIME"},
+                )
+                # Near-zero shift should be undertime vs 8h std.
+                if isinstance(wm, (int, float)):
+                    record(
+                        "short shift marked UNDERTIME",
+                        "UNDERTIME",
+                        str(punct),
+                        punct == "UNDERTIME",
+                    )
 
-        # GET /attendance/my?from=&to= includes today's row
-        from datetime import date, timedelta
+            # GET /attendance/my?from=&to= includes today's row
+            from datetime import date, timedelta
 
-        # Use a wide window so IST "today" is covered regardless of UTC clock.
-        today = date.today()
-        r = requests.get(
-            f"{BASE}/api/attendance/my",
-            headers=punch_h,
-            params={
-                "from": (today - timedelta(days=1)).isoformat(),
-                "to": (today + timedelta(days=1)).isoformat(),
-            },
-            timeout=30,
-        )
-        record(f"{punch_label} GET /attendance/my", "200", str(r.status_code), r.status_code == 200)
-        if r.status_code == 200 and day_id:
-            ids = [x.get("id") for x in r.json()]
-            record(
-                "my range includes today row",
-                "present",
-                "present" if day_id in ids else "missing",
-                day_id in ids,
+            # Use a wide window so IST "today" is covered regardless of UTC clock.
+            today = date.today()
+            r = requests.get(
+                f"{BASE}/api/attendance/my",
+                headers=punch_h,
+                params={
+                    "from": (today - timedelta(days=1)).isoformat(),
+                    "to": (today + timedelta(days=1)).isoformat(),
+                },
+                timeout=30,
             )
+            record(f"{punch_label} GET /attendance/my", "200", str(r.status_code), r.status_code == 200)
+            if r.status_code == 200 and day_id:
+                ids = [x.get("id") for x in r.json()]
+                record(
+                    "my range includes today row",
+                    "present",
+                    "present" if day_id in ids else "missing",
+                    day_id in ids,
+                )
 
     finally:
-        # Cleanup DB rows (attendance day + location) then restore policy.
+        # Cleanup only test-created attendance + location; never touch real today rows.
         try:
             import asyncio
             import sys
@@ -288,34 +325,18 @@ def main() -> int:
             backend_dir = repo / "backend"
             sys.path.insert(0, str(backend_dir))
             load_dotenv(backend_dir / ".env")
-            from core.timeutil import today_ist  # noqa: E402
 
             db_url = os.environ.get("DATABASE_URL")
-            # asyncpg requires a real date object for DATE columns — ISO strings raise DataError.
-            ist_today = today_ist()
 
             async def _cleanup() -> None:
                 eng = create_async_engine(db_url)
                 async with eng.begin() as conn:
-                    if day_id:
+                    if created_day_id:
                         await conn.execute(
                             text("DELETE FROM attendanceday WHERE id = :id"),
-                            {"id": day_id},
+                            {"id": created_day_id},
                         )
-                    await conn.execute(
-                        text(
-                            "DELETE FROM attendanceday "
-                            "WHERE staff_id = :sid AND date = :d"
-                        ),
-                        {"sid": punch_staff_id, "d": ist_today},
-                    )
                     if location_id:
-                        await conn.execute(
-                            text(
-                                "DELETE FROM attendanceday WHERE office_location_id = :lid"
-                            ),
-                            {"lid": location_id},
-                        )
                         await conn.execute(
                             text("DELETE FROM officelocation WHERE id = :lid"),
                             {"lid": location_id},

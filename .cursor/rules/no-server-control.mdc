@@ -1,0 +1,10 @@
+---
+description: Never start, stop, restart, or kill app servers; only the user runs them
+alwaysApply: true
+---
+
+# No server control
+
+- Do **not** start, stop, restart, or kill `uvicorn`, `npm start`, frontend/backend dev servers, or any other long-running / background server process.
+- Do **not** free or bind ports for those servers, or stop PIDs that own them, even to “fix a stuck reload.”
+- Only the user runs servers. If a restart or reload is required for a code change to take effect, **ask the user** to do it — do not run it yourself.

@@ -1,6 +1,8 @@
 """
 Manual smoke tests for leave / WFH / approvals / balance / WFH check-in bypass.
-Never prints tokens or passwords. Cleans up all rows created by this run.
+Never prints tokens or passwords. Cleans up rows created by this run only.
+If staff already has attendance for today, skip punch/WFH-geofence steps (PASS) and never
+delete or modify that attendance row.
 No field visits.
 """
 from __future__ import annotations
@@ -89,8 +91,10 @@ def main() -> int:
     leave_ids: list[str] = []
     wfh_ids: list[str] = []
     day_id: str | None = None
+    created_day_id: str | None = None  # only delete attendance we created this run
     leave_type_id: str | None = None
     unpaid_type_id: str | None = None
+    SKIP_MSG = "SKIP (already checked in today)"
 
     # Fixed Mon–Fri window starting next Monday (IST-ish local date is fine for planning).
     week_start = next_monday_on_or_after(date.today() + timedelta(days=1))
@@ -104,6 +108,9 @@ def main() -> int:
 
     def record(check: str, expected: str, got: str, ok: bool) -> None:
         results.append((check, expected, got, "PASS" if ok else "FAIL"))
+
+    def skip_check(check: str) -> None:
+        record(check, SKIP_MSG, SKIP_MSG, True)
 
     try:
         r = requests.get(f"{BASE}/api/attendance/policy", headers=admin_h, timeout=30)
@@ -602,10 +609,52 @@ def main() -> int:
         )
         record("staff POST approve 403", "403", str(r.status_code), r.status_code == 403)
 
-        # WFH + outside geofence check-in
+        # Approvals status filter: ALL / PENDING / APPROVED / DENIED (case-insensitive)
+        for typ in ("leave", "wfh", "checkout"):
+            for st in ("ALL", "all", "PENDING", "APPROVED", "DENIED"):
+                r = requests.get(
+                    f"{BASE}/api/attendance/approvals",
+                    headers=admin_h,
+                    params={"type": typ, "status": st},
+                    timeout=30,
+                )
+                ok = r.status_code == 200 and isinstance(r.json(), list)
+                record(
+                    f"admin GET approvals type={typ} status={st}",
+                    "200 list",
+                    f"{r.status_code} {type(r.json()).__name__ if r.status_code == 200 else r.text[:80]}",
+                    ok,
+                )
+            r_bad = requests.get(
+                f"{BASE}/api/attendance/approvals",
+                headers=admin_h,
+                params={"type": typ, "status": "NOPE"},
+                timeout=30,
+            )
+            record(
+                f"admin GET approvals type={typ} status=NOPE",
+                "400",
+                str(r_bad.status_code),
+                r_bad.status_code == 400,
+            )
+
+        # WFH + outside geofence check-in (skip punches if staff already has today)
         from core.timeutil import today_ist
 
         ist_today = today_ist()
+
+        r_today = requests.get(f"{BASE}/api/attendance/today", headers=staff_h, timeout=30)
+        today_body = r_today.json() if r_today.status_code == 200 else None
+        already_checked_in = bool(
+            isinstance(today_body, dict) and (today_body.get("check_in_at") or today_body.get("id"))
+        )
+        if already_checked_in:
+            record(
+                "staff already has attendance today",
+                SKIP_MSG,
+                str(today_body.get("id")),
+                True,
+            )
 
         r = requests.post(
             f"{BASE}/api/attendance/locations",
@@ -623,123 +672,160 @@ def main() -> int:
         if r.status_code == 200:
             location_id = r.json()["id"]
 
-        r = requests.post(
-            f"{BASE}/api/attendance/wfh",
-            headers=staff_h,
-            json={"dates": [ist_today.isoformat()], "reason": "__test_wfh__"},
-            timeout=30,
-        )
-        record("staff request WFH today", "200", str(r.status_code), r.status_code == 200)
-        wfh_id = None
-        if r.status_code == 200 and r.json():
-            wfh_id = r.json()[0]["id"]
-            wfh_ids.append(wfh_id)
+        if already_checked_in:
+            skip_check("staff request WFH today")
+            skip_check("WFH pending (direct_wfh=false)")
+            skip_check("outside check-in blocked before WFH approve")
+            skip_check("admin approve WFH")
+            skip_check("WFH decision_comment stored")
+            skip_check("outside check-in OK with approved WFH")
+            skip_check("enable checkout_approval")
+            skip_check("check-out with approval required")
+            skip_check("checkout status PENDING")
+            skip_check("list checkout approvals")
+            skip_check("checkout pending listed")
+            skip_check("admin approve checkout")
+            skip_check("checkout APPROVED")
+        else:
+            r = requests.post(
+                f"{BASE}/api/attendance/wfh",
+                headers=staff_h,
+                json={"dates": [ist_today.isoformat()], "reason": "__test_wfh__"},
+                timeout=30,
+            )
+            record("staff request WFH today", "200", str(r.status_code), r.status_code == 200)
+            wfh_id = None
+            if r.status_code == 200 and r.json():
+                wfh_id = r.json()[0]["id"]
+                wfh_ids.append(wfh_id)
+                record(
+                    "WFH pending (direct_wfh=false)",
+                    "PENDING",
+                    str(r.json()[0].get("status")),
+                    r.json()[0].get("status") == "PENDING",
+                )
+
+            # Outside check-in must fail while WFH still pending
+            r = requests.post(
+                f"{BASE}/api/attendance/check-in",
+                headers=staff_h,
+                json={
+                    "office_location_id": location_id,
+                    "latitude": OUTSIDE_LAT,
+                    "longitude": OUTSIDE_LNG,
+                    "selfie_url": "/uploads/selfies/test-wfh.png",
+                },
+                timeout=30,
+            )
             record(
-                "WFH pending (direct_wfh=false)",
-                "PENDING",
-                str(r.json()[0].get("status")),
-                r.json()[0].get("status") == "PENDING",
+                "outside check-in blocked before WFH approve",
+                "403",
+                str(r.status_code),
+                r.status_code == 403,
             )
 
-        # Outside check-in must fail while WFH still pending
-        r = requests.post(
-            f"{BASE}/api/attendance/check-in",
-            headers=staff_h,
-            json={
-                "office_location_id": location_id,
-                "latitude": OUTSIDE_LAT,
-                "longitude": OUTSIDE_LNG,
-                "selfie_url": "/uploads/selfies/test-wfh.png",
-            },
-            timeout=30,
-        )
-        record("outside check-in blocked before WFH approve", "403", str(r.status_code), r.status_code == 403)
+            r = requests.post(
+                f"{BASE}/api/attendance/approvals/wfh/{wfh_id}/approve",
+                headers=admin_h,
+                json={"comment": "wfh ok"},
+                timeout=30,
+            )
+            record("admin approve WFH", "200", str(r.status_code), r.status_code == 200)
+            if r.status_code == 200:
+                record(
+                    "WFH decision_comment stored",
+                    "wfh ok",
+                    str(r.json().get("decision_comment")),
+                    r.json().get("decision_comment") == "wfh ok",
+                )
 
-        r = requests.post(
-            f"{BASE}/api/attendance/approvals/wfh/{wfh_id}/approve",
-            headers=admin_h,
-            json={"comment": "wfh ok"},
-            timeout=30,
-        )
-        record("admin approve WFH", "200", str(r.status_code), r.status_code == 200)
-        if r.status_code == 200:
+            r = requests.post(
+                f"{BASE}/api/attendance/check-in",
+                headers=staff_h,
+                json={
+                    "office_location_id": location_id,
+                    "latitude": OUTSIDE_LAT,
+                    "longitude": OUTSIDE_LNG,
+                    "selfie_url": "/uploads/selfies/test-wfh.png",
+                },
+                timeout=30,
+            )
             record(
-                "WFH decision_comment stored",
-                "wfh ok",
-                str(r.json().get("decision_comment")),
-                r.json().get("decision_comment") == "wfh ok",
+                "outside check-in OK with approved WFH",
+                "200",
+                str(r.status_code),
+                r.status_code == 200,
+            )
+            if r.status_code == 200:
+                day_id = r.json().get("id")
+                created_day_id = day_id
+
+            # Checkout approvals (temporary policy.checkout_approval=true)
+            r = requests.put(
+                f"{BASE}/api/attendance/policy",
+                headers=admin_h,
+                json={"checkout_approval": True},
+                timeout=30,
+            )
+            record("enable checkout_approval", "200", str(r.status_code), r.status_code == 200)
+
+            r = requests.post(
+                f"{BASE}/api/attendance/check-out",
+                headers=staff_h,
+                json={
+                    "latitude": OUTSIDE_LAT,
+                    "longitude": OUTSIDE_LNG,
+                    "selfie_url": "/uploads/selfies/test-wfh-out.png",
+                },
+                timeout=30,
+            )
+            record(
+                "check-out with approval required",
+                "200",
+                str(r.status_code),
+                r.status_code == 200,
+            )
+            if r.status_code == 200:
+                day_id = r.json().get("id") or day_id
+                created_day_id = day_id or created_day_id
+                record(
+                    "checkout status PENDING",
+                    "PENDING",
+                    str(r.json().get("checkout_approval_status")),
+                    r.json().get("checkout_approval_status") == "PENDING",
+                )
+
+            r = requests.get(
+                f"{BASE}/api/attendance/approvals",
+                headers=admin_h,
+                params={"type": "checkout", "status": "PENDING"},
+                timeout=30,
+            )
+            record("list checkout approvals", "200", str(r.status_code), r.status_code == 200)
+            listed = False
+            if r.status_code == 200:
+                listed = any(x.get("id") == day_id for x in r.json())
+            record(
+                "checkout pending listed",
+                "present",
+                "present" if listed else "missing",
+                listed,
             )
 
-        r = requests.post(
-            f"{BASE}/api/attendance/check-in",
-            headers=staff_h,
-            json={
-                "office_location_id": location_id,
-                "latitude": OUTSIDE_LAT,
-                "longitude": OUTSIDE_LNG,
-                "selfie_url": "/uploads/selfies/test-wfh.png",
-            },
-            timeout=30,
-        )
-        record("outside check-in OK with approved WFH", "200", str(r.status_code), r.status_code == 200)
-        if r.status_code == 200:
-            day_id = r.json().get("id")
-
-        # Checkout approvals (temporary policy.checkout_approval=true)
-        r = requests.put(
-            f"{BASE}/api/attendance/policy",
-            headers=admin_h,
-            json={"checkout_approval": True},
-            timeout=30,
-        )
-        record("enable checkout_approval", "200", str(r.status_code), r.status_code == 200)
-
-        r = requests.post(
-            f"{BASE}/api/attendance/check-out",
-            headers=staff_h,
-            json={
-                "latitude": OUTSIDE_LAT,
-                "longitude": OUTSIDE_LNG,
-                "selfie_url": "/uploads/selfies/test-wfh-out.png",
-            },
-            timeout=30,
-        )
-        record("check-out with approval required", "200", str(r.status_code), r.status_code == 200)
-        if r.status_code == 200:
-            day_id = r.json().get("id") or day_id
-            record(
-                "checkout status PENDING",
-                "PENDING",
-                str(r.json().get("checkout_approval_status")),
-                r.json().get("checkout_approval_status") == "PENDING",
+            r = requests.post(
+                f"{BASE}/api/attendance/approvals/checkout/{day_id}/approve",
+                headers=admin_h,
+                json={"comment": "checkout ok"},
+                timeout=30,
             )
-
-        r = requests.get(
-            f"{BASE}/api/attendance/approvals",
-            headers=admin_h,
-            params={"type": "checkout", "status": "PENDING"},
-            timeout=30,
-        )
-        record("list checkout approvals", "200", str(r.status_code), r.status_code == 200)
-        listed = False
-        if r.status_code == 200:
-            listed = any(x.get("id") == day_id for x in r.json())
-        record("checkout pending listed", "present", "present" if listed else "missing", listed)
-
-        r = requests.post(
-            f"{BASE}/api/attendance/approvals/checkout/{day_id}/approve",
-            headers=admin_h,
-            json={"comment": "checkout ok"},
-            timeout=30,
-        )
-        record("admin approve checkout", "200", str(r.status_code), r.status_code == 200)
-        if r.status_code == 200:
-            record(
-                "checkout APPROVED",
-                "APPROVED",
-                str(r.json().get("checkout_approval_status")),
-                r.json().get("checkout_approval_status") == "APPROVED",
-            )
+            record("admin approve checkout", "200", str(r.status_code), r.status_code == 200)
+            if r.status_code == 200:
+                record(
+                    "checkout APPROVED",
+                    "APPROVED",
+                    str(r.json().get("checkout_approval_status")),
+                    r.json().get("checkout_approval_status") == "APPROVED",
+                )
 
         r = requests.get(f"{BASE}/api/attendance/today-summary", headers=admin_h, timeout=30)
         record("admin today-summary", "200", str(r.status_code), r.status_code == 200)
@@ -759,10 +845,8 @@ def main() -> int:
             if str(backend_dir) not in sys.path:
                 sys.path.insert(0, str(backend_dir))
             load_dotenv(backend_dir / ".env")
-            from core.timeutil import today_ist  # noqa: E402
 
             db_url = os.environ.get("DATABASE_URL")
-            ist_today = today_ist()
 
             async def _cleanup() -> None:
                 eng = create_async_engine(db_url)
@@ -791,23 +875,13 @@ def main() -> int:
                         ),
                         {"sid": punch_staff_id},
                     )
-                    if day_id:
+                    # Never delete real attendance — only the day this run created.
+                    if created_day_id:
                         await conn.execute(
                             text("DELETE FROM attendanceday WHERE id = :id"),
-                            {"id": day_id},
+                            {"id": created_day_id},
                         )
-                    await conn.execute(
-                        text(
-                            "DELETE FROM attendanceday "
-                            "WHERE staff_id = :sid AND date = :d"
-                        ),
-                        {"sid": punch_staff_id, "d": ist_today},
-                    )
                     if location_id:
-                        await conn.execute(
-                            text("DELETE FROM attendanceday WHERE office_location_id = :lid"),
-                            {"lid": location_id},
-                        )
                         await conn.execute(
                             text("DELETE FROM officelocation WHERE id = :lid"),
                             {"lid": location_id},

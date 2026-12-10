@@ -27,6 +27,7 @@ class AttendancePolicyOut(BaseModel):
     optional_holidays: int
     auto_leave: bool
     direct_wfh: bool
+    allow_self_approval: bool = False
     created_at: datetime
     updated_at: datetime
 
@@ -58,6 +59,7 @@ class AttendancePolicyUpdate(BaseModel):
     optional_holidays: Optional[int] = Field(default=None, ge=0)
     auto_leave: Optional[bool] = None
     direct_wfh: Optional[bool] = None
+    allow_self_approval: Optional[bool] = None
 
     @field_validator("working_days")
     @classmethod
@@ -258,6 +260,10 @@ class LeaveRequestOut(BaseModel):
     decision_comment: Optional[str] = None
     created_at: datetime
     updated_at: datetime
+    staff_name: Optional[str] = None
+    leave_type_name: Optional[str] = None
+    is_self_approved: Optional[bool] = None
+    decided_by_label: Optional[str] = None
 
 
 class WfhRequestCreate(BaseModel):
@@ -279,6 +285,9 @@ class WfhRequestOut(BaseModel):
     decision_comment: Optional[str] = None
     created_at: datetime
     updated_at: datetime
+    staff_name: Optional[str] = None
+    is_self_approved: Optional[bool] = None
+    decided_by_label: Optional[str] = None
 
 
 class CheckoutApprovalOut(BaseModel):
@@ -297,6 +306,9 @@ class CheckoutApprovalOut(BaseModel):
     notes: Optional[str] = None
     created_at: datetime
     updated_at: datetime
+    staff_name: Optional[str] = None
+    is_self_approved: Optional[bool] = None
+    decided_by_label: Optional[str] = None
 
 
 class LeaveBalanceOut(BaseModel):

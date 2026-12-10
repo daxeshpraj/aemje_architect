@@ -297,6 +297,7 @@ export default function WorkplaceSettings() {
         optional_holidays: Number(policy.optional_holidays),
         auto_leave: !!policy.auto_leave,
         direct_wfh: !!policy.direct_wfh,
+        allow_self_approval: !!policy.allow_self_approval,
       };
       const res = await axios.put(`${API}/attendance/policy`, payload);
       const savedHours = normalizeDayHours(res.data.day_hours);
@@ -801,6 +802,18 @@ export default function WorkplaceSettings() {
                       <Switch
                         checked={!!policy.direct_wfh}
                         onCheckedChange={(v) => setPolicy({ ...policy, direct_wfh: v })}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-3 p-3 rounded-lg bg-gray-50 dark:bg-gray-800/50 border border-gray-200 dark:border-gray-700 sm:col-span-2">
+                      <div>
+                        <p className="text-sm font-medium text-gray-900 dark:text-white">Allow self-approval</p>
+                        <p className="text-xs text-gray-500">
+                          Admins may approve their own leave / WFH / checkout (shown as Self-approved)
+                        </p>
+                      </div>
+                      <Switch
+                        checked={!!policy.allow_self_approval}
+                        onCheckedChange={(v) => setPolicy({ ...policy, allow_self_approval: v })}
                       />
                     </div>
                   </div>

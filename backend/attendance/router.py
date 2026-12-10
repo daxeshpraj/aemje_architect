@@ -112,6 +112,81 @@ def _require_linked_staff(user) -> str:
     return staff_id
 
 
+def _assert_can_decide(policy: AttendancePolicy, current_user, staff_id: str) -> None:
+    """Block self-approval unless policy.allow_self_approval is enabled."""
+    if getattr(policy, "allow_self_approval", False):
+        return
+    linked = getattr(current_user, "linked_staff_id", None)
+    if linked and linked == staff_id:
+        raise HTTPException(
+            status_code=403,
+            detail="You can't approve your own request",
+        )
+
+
+async def _staff_name_map(session: AsyncSession, staff_ids: Set[str]) -> dict:
+    if not staff_ids:
+        return {}
+    from server import Staff
+
+    result = await session.execute(select(Staff).where(Staff.id.in_(list(staff_ids))))
+    return {s.id: s.name for s in result.scalars().all()}
+
+
+async def _requester_user_ids(session: AsyncSession, staff_ids: Set[str]) -> dict:
+    """Map staff_id -> user.id for users linked to those staff rows."""
+    if not staff_ids:
+        return {}
+    from server import User
+
+    result = await session.execute(
+        select(User).where(User.linked_staff_id.in_(list(staff_ids)))
+    )
+    out: dict = {}
+    for u in result.scalars().all():
+        if u.linked_staff_id and u.linked_staff_id not in out:
+            out[u.linked_staff_id] = u.id
+    return out
+
+
+def _decision_meta(
+    decided_by: Optional[str],
+    requester_user_id: Optional[str],
+    user_names: dict,
+):
+    """Return (is_self_approved, decided_by_name, decided_by_label)."""
+    if not decided_by:
+        return None, None, None
+    is_self = bool(requester_user_id and decided_by == requester_user_id)
+    name = user_names.get(decided_by)
+    label = "Self-approved" if is_self else name
+    return is_self, name, label
+
+
+async def _user_display_names(session: AsyncSession, user_ids: Set[str]) -> dict:
+    if not user_ids:
+        return {}
+    from server import User
+
+    result = await session.execute(select(User).where(User.id.in_(list(user_ids))))
+    out: dict = {}
+    for u in result.scalars().all():
+        out[u.id] = (u.full_name or u.username or u.id).strip()
+    return out
+
+
+def _parse_checkout_decision_comment(notes: Optional[str]) -> Optional[str]:
+    if not notes:
+        return None
+    for line in reversed(str(notes).splitlines()):
+        s = line.strip()
+        for prefix in ("[checkout deny]", "[checkout approve]"):
+            if s.lower().startswith(prefix):
+                rest = s[len(prefix) :].strip()
+                return rest or None
+    return None
+
+
 def _day_out(row: AttendanceDay) -> AttendanceDayOut:
     data = AttendanceDayOut.model_validate(row)
     if row.worked_hours is not None:
@@ -772,7 +847,7 @@ async def check_out(
 
 # --- Employee leave / WFH / balance -------------------------------------------
 
-@router.get("/leaves/preview", dependencies=[_employee])
+@router.get("/leaves/preview", dependencies=[_attendance_user])
 async def preview_leave_days(
     start: DateOnly = Query(...),
     end: DateOnly = Query(...),
@@ -1001,51 +1076,132 @@ async def leave_on_behalf(
 async def list_approvals(
     type: str = Query(..., pattern="^(leave|wfh|checkout)$"),
     user_id: Optional[str] = Query(default=None),
-    status: str = Query(default="PENDING"),
+    staff_id: Optional[str] = Query(default=None),
+    status: str = Query(
+        default="PENDING",
+        description="ALL | PENDING | APPROVED | DENIED (case-insensitive)",
+    ),
     session: AsyncSession = Depends(get_session),
 ):
-    try:
-        status_enum = RequestStatus(status)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=f"Invalid status: {status}") from e
+    # Parse status as plain text first — never feed "ALL" into RequestStatus.
+    status_key = str(status or "PENDING").strip().upper()
+    allowed_status = {"ALL", "PENDING", "APPROVED", "DENIED"}
+    if status_key not in allowed_status:
+        raise HTTPException(
+            status_code=400,
+            detail="status must be ALL, PENDING, APPROVED, or DENIED",
+        )
+    status_enum: Optional[RequestStatus] = (
+        None if status_key == "ALL" else RequestStatus(status_key)
+    )
 
-    staff_id: Optional[str] = None
-    if user_id:
+    filter_staff_id: Optional[str] = staff_id
+    if filter_staff_id is None and user_id:
         from server import User
 
         user = await session.get(User, user_id)
         if user is None:
             raise HTTPException(status_code=404, detail="User not found")
-        staff_id = user.linked_staff_id
-        if not staff_id:
+        filter_staff_id = user.linked_staff_id
+        if not filter_staff_id:
             return []
 
     if type == "checkout":
         stmt = select(AttendanceDay).where(
-            AttendanceDay.checkout_approval_status == status_enum
+            AttendanceDay.checkout_approval_status.is_not(None)
         )
-        if staff_id:
-            stmt = stmt.where(AttendanceDay.staff_id == staff_id)
-        stmt = stmt.order_by(AttendanceDay.work_date.desc(), AttendanceDay.created_at.asc())
+        if status_enum is not None:
+            stmt = stmt.where(AttendanceDay.checkout_approval_status == status_enum)
+        if filter_staff_id:
+            stmt = stmt.where(AttendanceDay.staff_id == filter_staff_id)
+        stmt = stmt.order_by(
+            AttendanceDay.updated_at.desc(),
+            AttendanceDay.created_at.desc(),
+        )
         result = await session.execute(stmt)
-        return [
-            CheckoutApprovalOut.model_validate(r) for r in result.scalars().all()
-        ]
+        rows = list(result.scalars().all())
+        names = await _staff_name_map(session, {r.staff_id for r in rows})
+        out = []
+        for r in rows:
+            item = CheckoutApprovalOut.model_validate(r)
+            item.staff_name = names.get(r.staff_id)
+            data = item.model_dump(mode="json")
+            st = (
+                r.checkout_approval_status.value
+                if hasattr(r.checkout_approval_status, "value")
+                else str(r.checkout_approval_status)
+            )
+            data["status"] = st
+            decided = st in ("APPROVED", "DENIED")
+            data["decided_by"] = None
+            data["decided_by_name"] = None
+            data["decided_by_label"] = None
+            data["is_self_approved"] = None
+            data["decided_at"] = r.updated_at.isoformat() if decided and r.updated_at else None
+            data["decision_comment"] = (
+                _parse_checkout_decision_comment(r.notes) if decided else None
+            )
+            out.append(data)
+        return out
 
     if type == "leave":
-        stmt = select(LeaveRequest).where(LeaveRequest.status == status_enum)
-        if staff_id:
-            stmt = stmt.where(LeaveRequest.staff_id == staff_id)
-        stmt = stmt.order_by(LeaveRequest.created_at.asc())
+        stmt = select(LeaveRequest)
+        if status_enum is not None:
+            stmt = stmt.where(LeaveRequest.status == status_enum)
+        if filter_staff_id:
+            stmt = stmt.where(LeaveRequest.staff_id == filter_staff_id)
+        stmt = stmt.order_by(LeaveRequest.created_at.desc())
         result = await session.execute(stmt)
-        return [_leave_out(r) for r in result.scalars().all()]
+        rows = list(result.scalars().all())
+        names = await _staff_name_map(session, {r.staff_id for r in rows})
+        requesters = await _requester_user_ids(session, {r.staff_id for r in rows})
+        decider_ids = {r.decided_by for r in rows if r.decided_by}
+        user_names = await _user_display_names(session, decider_ids)
+        type_ids = {r.leave_type_id for r in rows}
+        type_names: dict = {}
+        if type_ids:
+            lt_res = await session.execute(select(LeaveType).where(LeaveType.id.in_(list(type_ids))))
+            type_names = {t.id: t.name for t in lt_res.scalars().all()}
+        out = []
+        for r in rows:
+            item = _leave_out(r)
+            item.staff_name = names.get(r.staff_id)
+            item.leave_type_name = type_names.get(r.leave_type_id)
+            is_self, by_name, label = _decision_meta(
+                r.decided_by, requesters.get(r.staff_id), user_names
+            )
+            item.is_self_approved = is_self
+            item.decided_by_label = label
+            data = item.model_dump(mode="json")
+            data["decided_by_name"] = by_name
+            out.append(data)
+        return out
 
-    stmt = select(WfhRequest).where(WfhRequest.status == status_enum)
-    if staff_id:
-        stmt = stmt.where(WfhRequest.staff_id == staff_id)
-    stmt = stmt.order_by(WfhRequest.work_date.asc(), WfhRequest.created_at.asc())
+    stmt = select(WfhRequest)
+    if status_enum is not None:
+        stmt = stmt.where(WfhRequest.status == status_enum)
+    if filter_staff_id:
+        stmt = stmt.where(WfhRequest.staff_id == filter_staff_id)
+    stmt = stmt.order_by(WfhRequest.created_at.desc())
     result = await session.execute(stmt)
-    return [_wfh_out(r) for r in result.scalars().all()]
+    rows = list(result.scalars().all())
+    names = await _staff_name_map(session, {r.staff_id for r in rows})
+    requesters = await _requester_user_ids(session, {r.staff_id for r in rows})
+    decider_ids = {r.decided_by for r in rows if r.decided_by}
+    user_names = await _user_display_names(session, decider_ids)
+    out = []
+    for r in rows:
+        item = _wfh_out(r)
+        item.staff_name = names.get(r.staff_id)
+        is_self, by_name, label = _decision_meta(
+            r.decided_by, requesters.get(r.staff_id), user_names
+        )
+        item.is_self_approved = is_self
+        item.decided_by_label = label
+        data = item.model_dump(mode="json")
+        data["decided_by_name"] = by_name
+        out.append(data)
+    return out
 
 
 @router.post("/approvals/{req_type}/{req_id}/approve", dependencies=[_admin])
@@ -1071,6 +1227,7 @@ async def approve_request(
             raise HTTPException(
                 status_code=400, detail="Only PENDING checkout approvals can be approved"
             )
+        _assert_can_decide(policy, current_user, row.staff_id)
         row.checkout_approval_status = RequestStatus.APPROVED
         if comment:
             note = (row.notes or "").strip()
@@ -1087,6 +1244,7 @@ async def approve_request(
             raise HTTPException(status_code=404, detail="Leave request not found")
         if row.status != RequestStatus.PENDING:
             raise HTTPException(status_code=400, detail="Only PENDING requests can be approved")
+        _assert_can_decide(policy, current_user, row.staff_id)
         row.status = RequestStatus.APPROVED
         row.decided_by = current_user.id
         row.decided_at = now
@@ -1103,6 +1261,7 @@ async def approve_request(
         raise HTTPException(status_code=404, detail="WFH request not found")
     if row.status != RequestStatus.PENDING:
         raise HTTPException(status_code=400, detail="Only PENDING requests can be approved")
+    _assert_can_decide(policy, current_user, row.staff_id)
     row.status = RequestStatus.APPROVED
     row.decided_by = current_user.id
     row.decided_at = now
@@ -1125,6 +1284,7 @@ async def deny_request(
     if req_type not in ("leave", "wfh", "checkout"):
         raise HTTPException(status_code=400, detail="type must be leave, wfh, or checkout")
 
+    policy = await _get_policy(session)
     now = _utcnow_naive()
     comment = (body.comment or "").strip() or None
 
@@ -1136,6 +1296,7 @@ async def deny_request(
             raise HTTPException(
                 status_code=400, detail="Only PENDING checkout approvals can be denied"
             )
+        _assert_can_decide(policy, current_user, row.staff_id)
         row.checkout_approval_status = RequestStatus.DENIED
         if comment:
             note = (row.notes or "").strip()
@@ -1152,6 +1313,7 @@ async def deny_request(
             raise HTTPException(status_code=404, detail="Leave request not found")
         if row.status != RequestStatus.PENDING:
             raise HTTPException(status_code=400, detail="Only PENDING requests can be denied")
+        _assert_can_decide(policy, current_user, row.staff_id)
         row.status = RequestStatus.DENIED
         row.decided_by = current_user.id
         row.decided_at = now
@@ -1167,6 +1329,7 @@ async def deny_request(
         raise HTTPException(status_code=404, detail="WFH request not found")
     if row.status != RequestStatus.PENDING:
         raise HTTPException(status_code=400, detail="Only PENDING requests can be denied")
+    _assert_can_decide(policy, current_user, row.staff_id)
     row.status = RequestStatus.DENIED
     row.decided_by = current_user.id
     row.decided_at = now

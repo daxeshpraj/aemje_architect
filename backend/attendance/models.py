@@ -125,6 +125,7 @@ class AttendancePolicy(SQLModel, table=True):
     optional_holidays: int = Field(default=10)
     auto_leave: bool = Field(default=False)
     direct_wfh: bool = Field(default=False)
+    allow_self_approval: bool = Field(default=False)
     created_at: datetime = naive_dt(default_factory=_utcnow_naive)
     updated_at: datetime = naive_dt(default_factory=_utcnow_naive)
 
