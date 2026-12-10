@@ -43,6 +43,7 @@ from core.deps import (  # noqa: E402
 from attendance.router import router as attendance_router  # noqa: E402
 from attendance import models as attendance_models  # noqa: E402,F401
 from tasks.router import router as tasks_router  # noqa: E402
+from tasks import models as tasks_models  # noqa: E402,F401
 
 def naive_dt(**kwargs):
     """SQLModel 0.0.22+ treats datetime as timezone-aware. This DB stores naive timestamps."""
