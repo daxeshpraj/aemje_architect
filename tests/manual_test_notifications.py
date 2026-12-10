@@ -6,14 +6,55 @@ No server start/restart.
 """
 from __future__ import annotations
 
+import asyncio
 import getpass
 import os
 import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import requests
 
 BASE = os.environ.get("API_BASE", "http://127.0.0.1:8000").rstrip("/")
+
+
+def _load_backend_env() -> None:
+    backend_dir = Path(__file__).resolve().parents[1] / "backend"
+    env_path = backend_dir / ".env"
+    if not env_path.is_file():
+        return
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip().strip('"').strip("'")
+        if k and k not in os.environ:
+            os.environ[k] = v
+
+
+async def _db_delete_notifications_by_link_ids(link_ids: list[str]) -> int:
+    """Delete notification rows whose link_id is in link_ids. Returns rowcount."""
+    ids = [x for x in {*(link_ids or [])} if x]
+    if not ids:
+        return 0
+    _load_backend_env()
+    db_url = os.environ.get("DATABASE_URL")
+    if not db_url:
+        return 0
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    eng = create_async_engine(db_url)
+    try:
+        async with eng.begin() as conn:
+            result = await conn.execute(
+                text("DELETE FROM notification WHERE link_id = ANY(:ids)"),
+                {"ids": ids},
+            )
+            return int(result.rowcount or 0)
+    finally:
+        await eng.dispose()
 
 
 def require_env(name: str) -> str:
@@ -168,6 +209,7 @@ def main() -> int:
     created_task_ids: list[str] = []
     created_leave_ids: list[str] = []
     created_notif_ids: list[str] = []
+    notif_link_ids: list[str] = []
 
     def track_new_notifs(headers: dict, before: int) -> list:
         items = list_unread(headers)
@@ -204,8 +246,12 @@ def main() -> int:
         )
         task = r.json() if r.status_code == 200 else {}
         task_id = task.get("id")
+        task_code = task.get("code")
         if task_id:
             created_task_ids.append(task_id)
+            notif_link_ids.append(task_id)
+        if task_code:
+            notif_link_ids.append(task_code)
         after_staff = unread_count(staff_h)
         after_admin = unread_count(admin_h)
         record(
@@ -310,6 +356,7 @@ def main() -> int:
             leave_id = leave.get("id")
             if leave_id:
                 created_leave_ids.append(leave_id)
+                notif_link_ids.append(leave_id)
             after_by_approver = {
                 uname: unread_count(h) for uname, h in leave_approver_headers
             }
@@ -427,6 +474,15 @@ def main() -> int:
         record(results, "POST /notifications/read-all", r.status_code == 200, str(r.status_code))
 
     finally:
+        # Delete notifications linked to this run's tasks/leaves (by link_id)
+        try:
+            deleted = asyncio.run(
+                _db_delete_notifications_by_link_ids(notif_link_ids)
+            )
+            print(f"Cleanup: deleted {deleted} notification(s) by link_id")
+        except Exception as e:
+            print(f"Cleanup: notification delete failed ({e})")
+
         # Cleanup tasks
         for tid in created_task_ids:
             try:
@@ -435,24 +491,13 @@ def main() -> int:
                 )
             except Exception:
                 pass
-        # Cleanup leaves (cancel if pending)
+        # Cleanup leaves (cancel if pending; approved leaves may remain)
         for lid in created_leave_ids:
             try:
                 requests.delete(
                     f"{BASE}/api/attendance/leaves/{lid}",
                     headers=staff_h,
                     timeout=30,
-                )
-            except Exception:
-                pass
-        # Mark remaining test notifications read (no delete API — read-all)
-        cleanup_headers = {id(h): h for h in (staff_h, reviewer_h, admin_h)}
-        for _, h in leave_approver_headers:
-            cleanup_headers[id(h)] = h
-        for h in cleanup_headers.values():
-            try:
-                requests.post(
-                    f"{BASE}/api/notifications/read-all", headers=h, timeout=30
                 )
             except Exception:
                 pass
