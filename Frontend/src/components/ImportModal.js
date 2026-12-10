@@ -10,17 +10,17 @@ import {
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { toast } from "sonner";
-
-const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
-import { 
-  Upload, 
-  X, 
-  FileText, 
-  AlertCircle, 
+import {
+  Upload,
+  X,
+  FileText,
+  AlertCircle,
   CheckCircle2,
   Loader2,
   Download
 } from "lucide-react";
+
+const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 
 const ImportModal = ({ isOpen, onClose, entityType, onImportSuccess, staff_id = null }) => {
   const [file, setFile] = useState(null);

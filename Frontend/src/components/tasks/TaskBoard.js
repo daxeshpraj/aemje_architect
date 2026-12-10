@@ -17,8 +17,9 @@ import {
   PRIORITY_FLAG,
   canEditTask,
   checklistProgress,
+  completeOrSendForChecking,
   dueLabel,
-  formatDetail,
+  formatAxiosError,
   getStoredUser,
   initials,
   isOverdueTask,
@@ -61,7 +62,7 @@ function TaskCard({ task, projectsById, dragging, disabled, onOpen }) {
           </span>
         </div>
         <div className="text-right text-[11px]">
-          {progress && (
+          {(progress?.total ?? 0) > 0 && (
             <div className="text-gray-500">
               {progress.done}/{progress.total}
             </div>
@@ -141,7 +142,7 @@ export default function TaskBoard({
   onChanged,
   onOpen,
 }) {
-  const user = getStoredUser();
+  const [user] = useState(() => getStoredUser());
   const [activeId, setActiveId] = useState(null);
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } })
@@ -183,12 +184,28 @@ export default function TaskBoard({
       if (overTask) newStatusId = overTask.status_id;
     }
     if (!newStatusId || task.status_id === newStatusId) return;
+    const target = (statuses || []).find((s) => s.id === newStatusId);
+    const toDone = !!(target && (target.is_done || target.automation === "COMPLETION"));
     try {
-      await axios.patch(`${API}/tasks/${task.id}`, { status_id: newStatusId });
-      toast.success("Status updated");
+      if (toDone) {
+        const result = await completeOrSendForChecking(task, {
+          completionStatusId: newStatusId,
+          isTasksAdmin,
+        });
+        if (result.kind === "error") {
+          toast.error(formatAxiosError(result.error, "Move failed"));
+          return;
+        }
+        toast.success(
+          result.kind === "sent" ? "Sent for checking" : "Marked done"
+        );
+      } else {
+        await axios.patch(`${API}/tasks/${task.id}`, { status_id: newStatusId });
+        toast.success("Status updated");
+      }
       onChanged?.();
     } catch (e) {
-      toast.error(formatDetail(e.response?.data?.detail) || "Move failed");
+      toast.error(formatAxiosError(e, "Move failed"));
     }
   };
 

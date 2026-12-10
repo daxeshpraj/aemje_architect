@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import axios from "axios";
 import { toast } from "sonner";
 import {
+  Filter,
   LayoutGrid,
   List,
   Loader2,
@@ -13,7 +14,6 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Badge } from "@/components/ui/badge";
 import {
   Select,
   SelectContent,
@@ -21,22 +21,26 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import TaskTable from "./TaskTable";
 import TaskBoard from "./TaskBoard";
 import TaskFormModal from "./TaskFormModal";
-import TaskDetailPlaceholder from "./TaskDetailPlaceholder";
+import TaskDetail from "./TaskDetail";
+import TaskGroupedList from "./TaskGroupedList";
 import {
   API,
-  PRIORITY_OPTIONS,
-  formatDetail,
+  SIMPLE_PRIORITIES,
+  fetchTasksLookups,
+  asListTask,
+  formatAxiosError,
   getStoredUser,
+  istLocalToUtcIso,
   readFiltersFromUrl,
+  readTaskCodeFromUrl,
   readViewMode,
+  setTaskCodeInUrl,
+  todayIstYmd,
   writeFiltersToUrl,
   writeViewMode,
 } from "./taskUtils";
-
-const PAGE_SIZE = 20;
 
 const FILTER_DEFAULTS = {
   q: "",
@@ -44,36 +48,279 @@ const FILTER_DEFAULTS = {
   due_from: "",
   due_to: "",
   status_id: "",
-  status_not: "",
   assignee_id: "",
   priority: "",
   project_id: "",
-  page: 1,
 };
 
-export default function TasksPage({ title, scope }) {
-  const user = getStoredUser();
+function readTabFromUrl() {
+  try {
+    return new URLSearchParams(window.location.search).get("tab") || "my";
+  } catch {
+    return "my";
+  }
+}
+
+function writeTabToUrl(tab) {
+  try {
+    const sp = new URLSearchParams(window.location.search);
+    if (tab && tab !== "my") sp.set("tab", tab);
+    else sp.delete("tab");
+    const qs = sp.toString();
+    window.history.replaceState(
+      null,
+      "",
+      `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash || ""}`
+    );
+  } catch {
+    /* ignore */
+  }
+}
+
+export default function TasksPage() {
+  const [user] = useState(() => getStoredUser());
+  const [tab, setTab] = useState(() => readTabFromUrl());
   const [view, setView] = useState(() => readViewMode());
   const [filters, setFilters] = useState(() => ({
     ...FILTER_DEFAULTS,
     ...readFiltersFromUrl(),
   }));
   const [qInput, setQInput] = useState(() => readFiltersFromUrl().q || "");
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [quickTitle, setQuickTitle] = useState("");
+  const [quickBusy, setQuickBusy] = useState(false);
 
   const [items, setItems] = useState([]);
-  const [boardItems, setBoardItems] = useState([]);
-  const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [statuses, setStatuses] = useState([]);
   const [users, setUsers] = useState([]);
   const [projects, setProjects] = useState([]);
   const [templates, setTemplates] = useState([]);
   const [reportUserIds, setReportUserIds] = useState([]);
+  const [isTasksAdmin, setIsTasksAdmin] = useState(user?.role === "ADMIN");
+  const [hasTeam, setHasTeam] = useState(!!user?.has_direct_reports);
 
   const [formOpen, setFormOpen] = useState(false);
   const [editId, setEditId] = useState(null);
-  const [detailTask, setDetailTask] = useState(null);
-  const [isTasksAdmin, setIsTasksAdmin] = useState(user?.role === "ADMIN");
+  const [detailId, setDetailId] = useState(null);
+  const [detailCode, setDetailCode] = useState("");
+  const deepLinkTried = React.useRef(false);
+
+  const scope = tab === "created" ? "created" : tab === "reviews" ? "reviews" : tab === "team" ? "team" : tab === "all" ? "all" : "my";
+
+  const tabs = useMemo(() => {
+    const list = [
+      { id: "my", label: "My tasks" },
+      { id: "created", label: "Assigned by me" },
+      { id: "reviews", label: "To check" },
+    ];
+    if (hasTeam) list.push({ id: "team", label: "My team" });
+    if (isTasksAdmin || user?.role === "ADMIN") list.push({ id: "all", label: "All" });
+    return list;
+  }, [hasTeam, isTasksAdmin, user?.role]);
+
+  const updateFilters = useCallback((patch) => {
+    setFilters((prev) => {
+      const next = { ...prev, ...patch };
+      writeFiltersToUrl(next);
+      return next;
+    });
+  }, []);
+
+  const selectTab = (id) => {
+    setTab(id);
+    writeTabToUrl(id);
+  };
+
+  const setViewMode = (mode) => {
+    setView(mode);
+    writeViewMode(mode);
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const meta = await fetchTasksLookups();
+        if (cancelled) return;
+        setIsTasksAdmin(meta.isTasksAdmin);
+        setStatuses(meta.statuses);
+        setUsers(meta.users);
+        setProjects(meta.projects);
+        setTemplates(meta.templates);
+        setReportUserIds(meta.reportUserIds);
+        setHasTeam(!!user?.has_direct_reports || meta.reportUserIds.length > 0);
+      } catch (e) {
+        if (!cancelled) toast.error(formatAxiosError(e, "Could not load task setup"));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.has_direct_reports]);
+
+  // Drop onto a valid tab if current one is hidden
+  useEffect(() => {
+    if (!tabs.some((t) => t.id === tab)) selectTab("my");
+  }, [tabs, tab]);
+
+  const loadList = useCallback(async () => {
+    setLoading(true);
+    const params = {
+      scope,
+      page: 1,
+      page_size: 200,
+      sort: "due_at",
+    };
+    if (filters.q) params.q = filters.q;
+    if (filters.overdue) params.overdue = true;
+    if (filters.due_from) params.due_from = filters.due_from;
+    if (filters.due_to) params.due_to = filters.due_to;
+    if (filters.status_id) params.status_id = filters.status_id;
+    if (filters.assignee_id) params.assignee_id = filters.assignee_id;
+    if (filters.priority) params.priority = filters.priority;
+    if (filters.project_id) params.project_id = filters.project_id;
+    try {
+      const res = await axios.get(`${API}/tasks`, { params });
+      setItems(res.data.items || []);
+    } catch (e) {
+      toast.error(formatAxiosError(e, "Could not load tasks"));
+      setItems([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [
+    scope,
+    filters.q,
+    filters.overdue,
+    filters.due_from,
+    filters.due_to,
+    filters.status_id,
+    filters.assignee_id,
+    filters.priority,
+    filters.project_id,
+  ]);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      setLoading(true);
+      const params = {
+        scope,
+        page: 1,
+        page_size: 200,
+        sort: "due_at",
+      };
+      if (filters.q) params.q = filters.q;
+      if (filters.overdue) params.overdue = true;
+      if (filters.due_from) params.due_from = filters.due_from;
+      if (filters.due_to) params.due_to = filters.due_to;
+      if (filters.status_id) params.status_id = filters.status_id;
+      if (filters.assignee_id) params.assignee_id = filters.assignee_id;
+      if (filters.priority) params.priority = filters.priority;
+      if (filters.project_id) params.project_id = filters.project_id;
+      try {
+        const res = await axios.get(`${API}/tasks`, { params });
+        if (!cancelled) setItems(res.data.items || []);
+      } catch (e) {
+        if (!cancelled) {
+          toast.error(formatAxiosError(e, "Could not load tasks"));
+          setItems([]);
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    scope,
+    filters.q,
+    filters.overdue,
+    filters.due_from,
+    filters.due_to,
+    filters.status_id,
+    filters.assignee_id,
+    filters.priority,
+    filters.project_id,
+  ]);
+
+  const openDetail = useCallback((task) => {
+    if (!task?.id) return;
+    setDetailId(task.id);
+    setDetailCode(task.code || "");
+    if (task.code) setTaskCodeInUrl(task.code);
+  }, []);
+
+  const closeDetail = useCallback(() => {
+    setDetailId(null);
+    setDetailCode("");
+    setTaskCodeInUrl("");
+  }, []);
+
+  useEffect(() => {
+    if (deepLinkTried.current) return;
+    const ref = readTaskCodeFromUrl();
+    if (!ref) return;
+    deepLinkTried.current = true;
+    let cancelled = false;
+    (async () => {
+      const isUuid =
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ref);
+      if (isUuid) {
+        if (!cancelled) {
+          setDetailId(ref);
+          setDetailCode("");
+        }
+        return;
+      }
+      try {
+        // Search across my + created so shared links still open
+        const res = await axios.get(`${API}/tasks`, {
+          params: { scope: "my", q: ref, page_size: 50 },
+        });
+        let items = res.data.items || [];
+        let hit = items.find((i) => String(i.code).toUpperCase() === ref.toUpperCase());
+        if (!hit) {
+          const res2 = await axios.get(`${API}/tasks`, {
+            params: { scope: "created", q: ref, page_size: 50 },
+          });
+          items = res2.data.items || [];
+          hit = items.find((i) => String(i.code).toUpperCase() === ref.toUpperCase());
+        }
+        if (!hit && (isTasksAdmin || user?.role === "ADMIN")) {
+          const res3 = await axios.get(`${API}/tasks`, {
+            params: { scope: "all", q: ref, page_size: 50 },
+          });
+          hit = (res3.data.items || []).find(
+            (i) => String(i.code).toUpperCase() === ref.toUpperCase()
+          );
+        }
+        if (hit && !cancelled) {
+          setDetailId(hit.id);
+          setDetailCode(hit.code || ref);
+        } else if (!cancelled) {
+          toast.error(`Task ${ref} was not found`);
+        }
+      } catch (e) {
+        if (!cancelled) toast.error(formatAxiosError(e, "Could not open task"));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isTasksAdmin, user?.role]);
+
+  const people = useMemo(
+    () =>
+      (users || []).map((u) => ({
+        id: u.id,
+        name: u.name || u.full_name || u.username || u.id,
+        linked_staff_id: u.linked_staff_id,
+      })),
+    [users]
+  );
 
   const projectsById = useMemo(() => {
     const map = {};
@@ -81,219 +328,72 @@ export default function TasksPage({ title, scope }) {
     return map;
   }, [projects]);
 
-  const updateFilters = useCallback((patch) => {
-    setFilters((prev) => {
-      const next = { ...prev, ...patch };
-      if (!("page" in patch)) next.page = 1;
-      writeFiltersToUrl(next);
-      return next;
-    });
-  }, []);
-
-  const setViewMode = (mode) => {
-    setView(mode);
-    writeViewMode(mode);
-  };
-
-  const loadMeta = useCallback(async () => {
-    const nextUsers = [];
-    try {
-      const perms = await axios.get(`${API}/permissions`);
-      const role = user?.role;
-      const admin =
-        role === "ADMIN" ||
-        (perms.data || []).some(
-          (p) =>
-            p.role === role && p.module_id === "tasks-admin" && p.is_enabled
-        );
-      setIsTasksAdmin(admin);
-    } catch {
-      setIsTasksAdmin(user?.role === "ADMIN");
-    }
-    try {
-      const st = await axios.get(`${API}/tasks/statuses`);
-      setStatuses(st.data || []);
-    } catch (e) {
-      toast.error(formatDetail(e.response?.data?.detail) || "Failed to load statuses");
-    }
-    try {
-      const u = await axios.get(`${API}/tasks/people`);
-      nextUsers.push(
-        ...(u.data || []).map((p) => ({
-          id: p.id,
-          name: p.name,
-          full_name: p.name,
-          linked_staff_id: p.linked_staff_id,
-        }))
-      );
-    } catch {
-      if (user) {
-        nextUsers.push({
-          id: user.id,
-          name: user.full_name || user.username,
-          full_name: user.full_name || user.username,
-        });
-      }
-    }
-    setUsers(nextUsers);
-    try {
-      const p = await axios.get(`${API}/tasks/projects`);
-      setProjects(p.data || []);
-    } catch {
-      setProjects([]);
-    }
-    try {
-      const t = await axios.get(`${API}/tasks/checklist-templates`);
-      setTemplates(t.data || []);
-    } catch {
-      setTemplates([]);
-    }
-    try {
-      const team = await axios.get(`${API}/attendance/my-team`);
-      const staffIds = new Set((team.data || []).map((s) => s.id));
-      const reportIds = nextUsers
-        .filter((u) => u.linked_staff_id && staffIds.has(u.linked_staff_id))
-        .map((u) => u.id);
-      setReportUserIds(reportIds);
-    } catch {
-      setReportUserIds([]);
-    }
-  }, [user]);
-
-  const buildParams = useCallback(
-    (extra = {}) => {
-      const params = { scope, page_size: PAGE_SIZE, ...extra };
-      if (filters.q) params.q = filters.q;
-      if (filters.overdue) params.overdue = true;
-      if (filters.due_from) params.due_from = filters.due_from;
-      if (filters.due_to) params.due_to = filters.due_to;
-      if (filters.status_id) params.status_id = filters.status_id;
-      if (filters.status_not) params.status_not = filters.status_not;
-      if (filters.assignee_id) params.assignee_id = filters.assignee_id;
-      if (filters.priority) params.priority = filters.priority;
-      if (filters.project_id) params.project_id = filters.project_id;
-      return params;
-    },
-    [scope, filters]
-  );
-
-  const loadList = useCallback(async () => {
-    setLoading(true);
-    try {
-      if (view === "board") {
-        const res = await axios.get(`${API}/tasks`, {
-          params: { ...buildParams({ page: 1, page_size: 200 }), page: 1, page_size: 200 },
-        });
-        setBoardItems(res.data.items || []);
-        setTotal(res.data.total || 0);
-        setItems(res.data.items || []);
-      } else {
-        const res = await axios.get(`${API}/tasks`, {
-          params: buildParams({ page: filters.page }),
-        });
-        setItems(res.data.items || []);
-        setTotal(res.data.total || 0);
-      }
-    } catch (e) {
-      toast.error(formatDetail(e.response?.data?.detail) || "Failed to load tasks");
-      setItems([]);
-      setBoardItems([]);
-      setTotal(0);
-    } finally {
-      setLoading(false);
-    }
-  }, [view, buildParams, filters.page]);
-
-  useEffect(() => {
-    loadMeta();
-  }, [loadMeta]);
-
-  useEffect(() => {
-    loadList();
-  }, [loadList]);
-
-  const activeChips = [];
-  if (filters.overdue) activeChips.push({ key: "overdue", label: "Overdue" });
-  if (filters.due_from || filters.due_to) {
-    activeChips.push({
-      key: "due",
-      label: `Due ${filters.due_from || "…"} → ${filters.due_to || "…"}`,
-    });
-  }
-  if (filters.status_id) {
-    const s = statuses.find((x) => x.id === filters.status_id);
-    activeChips.push({ key: "status_id", label: `Status: ${s?.name || "…"}` });
-  }
-  if (filters.status_not) {
-    const s = statuses.find((x) => x.id === filters.status_not);
-    activeChips.push({ key: "status_not", label: `Not: ${s?.name || "…"}` });
-  }
-  if (filters.assignee_id) {
-    const u = users.find((x) => x.id === filters.assignee_id);
-    activeChips.push({
-      key: "assignee_id",
-      label: `Assignee: ${u?.name || u?.full_name || u?.username || "…"}`,
-    });
-  }
-  if (filters.priority) {
-    activeChips.push({ key: "priority", label: filters.priority });
-  }
-  if (filters.project_id) {
-    const p = projectsById[filters.project_id];
-    activeChips.push({ key: "project_id", label: p?.name || "Project" });
-  }
-
-  const clearChip = (key) => {
-    if (key === "due") updateFilters({ due_from: "", due_to: "" });
-    else if (key === "overdue") updateFilters({ overdue: false });
-    else updateFilters({ [key]: "" });
-  };
-
-  const openCreate = () => {
-    setEditId(null);
-    setFormOpen(true);
-  };
-  const openEdit = (task) => {
-    setEditId(task.id);
-    setFormOpen(true);
-  };
-  const openDetail = async (task) => {
-    try {
-      const res = await axios.get(`${API}/tasks/${task.id}`);
-      setDetailTask(res.data);
-    } catch {
-      setDetailTask(task);
-    }
-  };
-
   const adminLike = isTasksAdmin || user?.role === "ADMIN";
 
+  const activeFilterCount = [
+    filters.overdue,
+    filters.due_from || filters.due_to,
+    filters.status_id,
+    filters.assignee_id,
+    filters.priority,
+    filters.project_id,
+  ].filter(Boolean).length;
+
+  const quickAdd = async () => {
+    const title = quickTitle.trim();
+    if (!title || !user?.id) return;
+    setQuickBusy(true);
+    try {
+      const due = istLocalToUtcIso(todayIstYmd(), "18:00");
+      const res = await axios.post(`${API}/tasks`, {
+        title,
+        assignee_id: user.id,
+        due_at: due,
+        priority: "MEDIUM",
+      });
+      setQuickTitle("");
+      toast.success("Task added");
+      const row = asListTask(res.data, {
+        assignee_name: user.full_name || user.username || "Me",
+        created_by_name: user.full_name || user.username || "Me",
+        checklist_total: 0,
+        checklist_done: 0,
+        overdue: false,
+        status_is_done: false,
+      });
+      setItems((prev) => [row, ...prev.filter((t) => t.id !== row.id)]);
+      loadList();
+    } catch (e) {
+      toast.error(formatAxiosError(e, "Could not add task"));
+    } finally {
+      setQuickBusy(false);
+    }
+  };
+
   return (
-    <div className="space-y-4 p-1">
-      <div className="flex flex-wrap items-start justify-between gap-3">
+    <div className="space-y-4" data-testid="tasks-page">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-semibold text-gray-900 dark:text-white">
-            {title}
-          </h1>
-          <p className="text-sm text-gray-500 dark:text-gray-400">
-            Scope: {scope}
-          </p>
+          <h1 className="text-2xl font-semibold text-gray-900 dark:text-white">Tasks</h1>
+          <p className="text-sm text-gray-500">What needs doing</p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex rounded-md border border-gray-200 p-0.5 dark:border-gray-700">
+        <div className="flex flex-wrap gap-2">
+          <div className="flex rounded-md border border-gray-200 dark:border-gray-700">
             <Button
               type="button"
+              variant={view === "list" ? "secondary" : "ghost"}
               size="sm"
-              variant={view === "table" ? "default" : "ghost"}
-              onClick={() => setViewMode("table")}
+              className="rounded-r-none"
+              onClick={() => setViewMode("list")}
             >
               <List className="mr-1 h-4 w-4" />
-              Table
+              List
             </Button>
             <Button
               type="button"
+              variant={view === "board" ? "secondary" : "ghost"}
               size="sm"
-              variant={view === "board" ? "default" : "ghost"}
+              className="rounded-l-none"
               onClick={() => setViewMode("board")}
             >
               <LayoutGrid className="mr-1 h-4 w-4" />
@@ -304,199 +404,233 @@ export default function TasksPage({ title, scope }) {
             <RefreshCcw className="mr-1 h-4 w-4" />
             Refresh
           </Button>
-          <Button type="button" size="sm" onClick={openCreate}>
+          <Button
+            type="button"
+            size="sm"
+            className="min-h-10 px-4"
+            onClick={() => {
+              setEditId(null);
+              setFormOpen(true);
+            }}
+          >
             <Plus className="mr-1 h-4 w-4" />
-            New Task
+            New task
           </Button>
         </div>
       </div>
 
-      <div className="flex flex-wrap items-end gap-3 rounded-lg border border-gray-200 bg-white p-3 dark:border-gray-800 dark:bg-gray-950">
-        <div className="min-w-[12rem] flex-1 space-y-1">
-          <Label className="text-xs">Search</Label>
-          <div className="relative">
-            <Search className="absolute left-2 top-2.5 h-4 w-4 text-gray-400" />
-            <Input
-              className="pl-8"
-              placeholder="Title or code"
-              value={qInput}
-              onChange={(e) => setQInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") updateFilters({ q: qInput.trim() });
-              }}
-              onBlur={() => updateFilters({ q: qInput.trim() })}
-            />
-          </div>
-        </div>
-        <div className="space-y-1">
-          <Label className="text-xs">Due from</Label>
+      {/* Tabs */}
+      <div className="-mx-1 flex gap-1 overflow-x-auto px-1 pb-1">
+        {tabs.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => selectTab(t.id)}
+            className={`min-h-10 shrink-0 rounded-full px-4 text-sm font-medium transition ${
+              tab === t.id
+                ? "bg-gray-900 text-white dark:bg-white dark:text-gray-900"
+                : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200"
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {/* Quick add — My tasks only */}
+      {tab === "my" && (
+        <form
+          className="flex gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            quickAdd();
+          }}
+        >
           <Input
-            type="date"
-            value={filters.due_from}
-            onChange={(e) => updateFilters({ due_from: e.target.value })}
+            className="min-h-11 text-base sm:text-sm"
+            placeholder="Add a task for today… (press Enter)"
+            value={quickTitle}
+            disabled={quickBusy}
+            onChange={(e) => setQuickTitle(e.target.value)}
           />
-        </div>
-        <div className="space-y-1">
-          <Label className="text-xs">Due to</Label>
+          <Button
+            type="submit"
+            className="min-h-11 shrink-0"
+            disabled={quickBusy || !quickTitle.trim()}
+          >
+            {quickBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : "Add"}
+          </Button>
+        </form>
+      )}
+
+      {/* Search + Filter */}
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative min-w-[12rem] flex-1">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
           <Input
-            type="date"
-            value={filters.due_to}
-            onChange={(e) => updateFilters({ due_to: e.target.value })}
+            className="min-h-11 pl-9 text-base sm:text-sm"
+            placeholder="Search tasks…"
+            value={qInput}
+            onChange={(e) => setQInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") updateFilters({ q: qInput.trim() });
+            }}
+            onBlur={() => {
+              if (qInput.trim() !== (filters.q || "")) {
+                updateFilters({ q: qInput.trim() });
+              }
+            }}
           />
-        </div>
-        <div className="space-y-1">
-          <Label className="text-xs">Status is</Label>
-          <Select
-            value={filters.status_id || "__any__"}
-            onValueChange={(v) =>
-              updateFilters({ status_id: v === "__any__" ? "" : v })
-            }
-          >
-            <SelectTrigger className="w-[9rem]">
-              <SelectValue placeholder="Any" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="__any__">Any</SelectItem>
-              {statuses.map((s) => (
-                <SelectItem key={s.id} value={s.id}>
-                  {s.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-        <div className="space-y-1">
-          <Label className="text-xs">Status is not</Label>
-          <Select
-            value={filters.status_not || "__any__"}
-            onValueChange={(v) =>
-              updateFilters({ status_not: v === "__any__" ? "" : v })
-            }
-          >
-            <SelectTrigger className="w-[9rem]">
-              <SelectValue placeholder="Any" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="__any__">Any</SelectItem>
-              {statuses.map((s) => (
-                <SelectItem key={s.id} value={s.id}>
-                  {s.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-        <div className="space-y-1">
-          <Label className="text-xs">Assignee</Label>
-          <Select
-            value={filters.assignee_id || "__any__"}
-            onValueChange={(v) =>
-              updateFilters({ assignee_id: v === "__any__" ? "" : v })
-            }
-          >
-            <SelectTrigger className="w-[10rem]">
-              <SelectValue placeholder="Any" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="__any__">Any</SelectItem>
-              {users.map((u) => (
-                <SelectItem key={u.id} value={u.id}>
-                  {u.name || u.full_name || u.username}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-        <div className="space-y-1">
-          <Label className="text-xs">Priority</Label>
-          <Select
-            value={filters.priority || "__any__"}
-            onValueChange={(v) =>
-              updateFilters({ priority: v === "__any__" ? "" : v })
-            }
-          >
-            <SelectTrigger className="w-[8rem]">
-              <SelectValue placeholder="Any" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="__any__">Any</SelectItem>
-              {PRIORITY_OPTIONS.map((p) => (
-                <SelectItem key={p} value={p}>
-                  {p}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-        <div className="space-y-1">
-          <Label className="text-xs">Project</Label>
-          <Select
-            value={filters.project_id || "__any__"}
-            onValueChange={(v) =>
-              updateFilters({ project_id: v === "__any__" ? "" : v })
-            }
-          >
-            <SelectTrigger className="w-[10rem]">
-              <SelectValue placeholder="Any" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="__any__">Any</SelectItem>
-              {projects.map((p) => (
-                <SelectItem key={p.id} value={p.id}>
-                  {p.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
         </div>
         <Button
           type="button"
-          variant={filters.overdue ? "default" : "outline"}
-          size="sm"
-          className="mb-0.5"
-          onClick={() => updateFilters({ overdue: !filters.overdue })}
+          variant="outline"
+          className="min-h-11"
+          onClick={() => setFilterOpen((v) => !v)}
         >
-          Overdue
+          <Filter className="mr-1 h-4 w-4" />
+          Filter
+          {activeFilterCount > 0 ? ` (${activeFilterCount})` : ""}
         </Button>
       </div>
 
-      {activeChips.length > 0 && (
-        <div className="flex flex-wrap gap-2">
-          {activeChips.map((c) => (
-            <Badge key={c.key} variant="secondary" className="gap-1 pr-1">
-              {c.label}
-              <button
-                type="button"
-                className="rounded-full p-0.5 hover:bg-black/10 dark:hover:bg-white/10"
-                onClick={() => clearChip(c.key)}
-              >
-                <X className="h-3 w-3" />
-              </button>
-            </Badge>
-          ))}
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={() => {
-              setQInput("");
-              const cleared = { ...FILTER_DEFAULTS };
-              writeFiltersToUrl(cleared);
-              setFilters(cleared);
-            }}
-          >
-            Clear filters
-          </Button>
+      {filterOpen && (
+        <div className="grid grid-cols-1 gap-3 rounded-lg border border-gray-200 bg-white p-4 dark:border-gray-800 dark:bg-gray-950 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="space-y-1">
+            <Label className="text-xs">Status</Label>
+            <Select
+              value={filters.status_id || "__any__"}
+              onValueChange={(v) =>
+                updateFilters({ status_id: v === "__any__" ? "" : v })
+              }
+            >
+              <SelectTrigger className="min-h-11">
+                <SelectValue placeholder="Any" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__any__">Any</SelectItem>
+                {statuses.map((s) => (
+                  <SelectItem key={s.id} value={s.id}>
+                    {s.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="space-y-1">
+            <Label className="text-xs">Assigned to</Label>
+            <Select
+              value={filters.assignee_id || "__any__"}
+              onValueChange={(v) =>
+                updateFilters({ assignee_id: v === "__any__" ? "" : v })
+              }
+            >
+              <SelectTrigger className="min-h-11">
+                <SelectValue placeholder="Anyone" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__any__">Anyone</SelectItem>
+                {people.map((p) => (
+                  <SelectItem key={p.id} value={p.id}>
+                    {p.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="space-y-1">
+            <Label className="text-xs">Priority</Label>
+            <Select
+              value={filters.priority || "__any__"}
+              onValueChange={(v) =>
+                updateFilters({ priority: v === "__any__" ? "" : v })
+              }
+            >
+              <SelectTrigger className="min-h-11">
+                <SelectValue placeholder="Any" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__any__">Any</SelectItem>
+                {SIMPLE_PRIORITIES.map((p) => (
+                  <SelectItem key={p.value} value={p.value}>
+                    {p.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="space-y-1">
+            <Label className="text-xs">Project</Label>
+            <Select
+              value={filters.project_id || "__any__"}
+              onValueChange={(v) =>
+                updateFilters({ project_id: v === "__any__" ? "" : v })
+              }
+            >
+              <SelectTrigger className="min-h-11">
+                <SelectValue placeholder="Any" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__any__">Any</SelectItem>
+                {projects.map((p) => (
+                  <SelectItem key={p.id} value={p.id}>
+                    {p.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="space-y-1">
+            <Label className="text-xs">Due from</Label>
+            <Input
+              type="date"
+              className="min-h-11"
+              value={filters.due_from || ""}
+              onChange={(e) => updateFilters({ due_from: e.target.value })}
+            />
+          </div>
+          <div className="space-y-1">
+            <Label className="text-xs">Due to</Label>
+            <Input
+              type="date"
+              className="min-h-11"
+              value={filters.due_to || ""}
+              onChange={(e) => updateFilters({ due_to: e.target.value })}
+            />
+          </div>
+          <div className="flex items-end gap-2 sm:col-span-2 lg:col-span-3">
+            <Button
+              type="button"
+              variant={filters.overdue ? "default" : "outline"}
+              className="min-h-11"
+              onClick={() => updateFilters({ overdue: !filters.overdue })}
+            >
+              Overdue only
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              className="min-h-11"
+              onClick={() => {
+                setQInput("");
+                setFilters({ ...FILTER_DEFAULTS });
+                writeFiltersToUrl({ ...FILTER_DEFAULTS });
+              }}
+            >
+              <X className="mr-1 h-4 w-4" />
+              Clear filters
+            </Button>
+          </div>
         </div>
       )}
 
       {loading ? (
         <div className="flex justify-center py-16">
-          <Loader2 className="h-7 w-7 animate-spin text-gray-400" />
+          <Loader2 className="h-8 w-8 animate-spin text-gray-400" />
         </div>
       ) : view === "board" ? (
         <TaskBoard
-          items={boardItems}
+          items={items}
           statuses={statuses}
           projectsById={projectsById}
           isTasksAdmin={adminLike}
@@ -505,19 +639,13 @@ export default function TasksPage({ title, scope }) {
           onOpen={openDetail}
         />
       ) : (
-        <TaskTable
+        <TaskGroupedList
           items={items}
-          total={total}
-          page={filters.page}
-          pageSize={PAGE_SIZE}
           statuses={statuses}
-          projectsById={projectsById}
           isTasksAdmin={adminLike}
           reportUserIds={reportUserIds}
-          onPageChange={(p) => updateFilters({ page: p })}
-          onChanged={loadList}
           onOpen={openDetail}
-          onEdit={openEdit}
+          onChanged={loadList}
         />
       )}
 
@@ -531,10 +659,18 @@ export default function TasksPage({ title, scope }) {
         onSaved={() => loadList()}
       />
 
-      {detailTask && (
-        <TaskDetailPlaceholder
-          task={detailTask}
-          onClose={() => setDetailTask(null)}
+      {detailId && (
+        <TaskDetail
+          taskId={detailId}
+          taskCode={detailCode}
+          statuses={statuses}
+          people={people}
+          projects={projects}
+          templates={templates}
+          isTasksAdmin={adminLike}
+          reportUserIds={reportUserIds}
+          onClose={closeDetail}
+          onChanged={loadList}
         />
       )}
     </div>

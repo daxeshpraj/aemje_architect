@@ -32,7 +32,8 @@ import {
   PRIORITY_OPTIONS,
   canEditTask,
   checklistProgress,
-  formatDetail,
+  completeOrSendForChecking,
+  formatAxiosError,
   formatIstDateTime,
   getStoredUser,
   initials,
@@ -55,17 +56,36 @@ export default function TaskTable({
   onOpen,
   onEdit,
 }) {
-  const user = getStoredUser();
+  const [user] = useState(() => getStoredUser());
   const [busyId, setBusyId] = useState(null);
 
   const patch = async (task, body) => {
     setBusyId(task.id);
     try {
+      if (body.status_id) {
+        const st = (statuses || []).find((s) => s.id === body.status_id);
+        const toDone = !!(st && (st.is_done || st.automation === "COMPLETION"));
+        if (toDone) {
+          const result = await completeOrSendForChecking(task, {
+            completionStatusId: body.status_id,
+            isTasksAdmin,
+          });
+          if (result.kind === "error") {
+            toast.error(formatAxiosError(result.error, "Update failed"));
+            return;
+          }
+          toast.success(
+            result.kind === "sent" ? "Sent for checking" : "Marked done"
+          );
+          onChanged?.();
+          return;
+        }
+      }
       await axios.patch(`${API}/tasks/${task.id}`, body);
       toast.success("Updated");
       onChanged?.();
     } catch (e) {
-      toast.error(formatDetail(e.response?.data?.detail) || "Update failed");
+      toast.error(formatAxiosError(e, "Update failed"));
     } finally {
       setBusyId(null);
     }
@@ -79,7 +99,7 @@ export default function TaskTable({
       toast.success("Deleted");
       onChanged?.();
     } catch (e) {
-      toast.error(formatDetail(e.response?.data?.detail) || "Delete failed");
+      toast.error(formatAxiosError(e, "Delete failed"));
     } finally {
       setBusyId(null);
     }
@@ -136,7 +156,7 @@ export default function TaskTable({
                       <div className="font-medium text-gray-900 dark:text-gray-100">
                         {task.title}
                       </div>
-                      {progress && (
+                      {(progress?.total ?? 0) > 0 && (
                         <div className="text-xs text-gray-500">
                           Checklist {progress.done}/{progress.total}
                         </div>

@@ -31,13 +31,7 @@ import {
   LiveTracker,
   WorkplaceSettings,
 } from "@/components/attendance";
-import {
-  MyTasks,
-  TeamTasks,
-  AllTasks,
-  MyReviews,
-  TaskSettings,
-} from "@/components/tasks";
+import { Tasks, TaskSettings } from "@/components/tasks";
 import { Toaster } from "@/components/ui/sonner";
 import {
   ChevronDown,
@@ -93,7 +87,8 @@ const PAGE_GATE = {
   "attendance-approvals": "attendance-admin",
   "attendance-reports": "attendance-admin",
   "workplace-settings": "attendance-admin",
-  "my-tasks": "tasks",
+  tasks: "tasks",
+  "my-tasks": "tasks", // legacy page-history ids
   "team-tasks": "tasks",
   "my-reviews": "tasks",
   "all-tasks": "tasks-admin",
@@ -408,6 +403,7 @@ function App() {
     }
     setSidebarOpen(false);
   };
+
   const handleBack = () => {
     if (pageHistory.length > 1) setPageHistory((prev) => prev.slice(0, -1));
   };
@@ -475,12 +471,12 @@ function App() {
           allowedModules.includes("attendance") && !!user.has_direct_reports
         );
       }
-      if (pageId === "team-tasks") {
-        const hasTasks =
+      if (pageId === "tasks") {
+        return (
           user.role === "ADMIN" ||
           allowedModules.includes("tasks") ||
-          allowedModules.includes("tasks-admin");
-        return hasTasks && !!user.has_direct_reports;
+          allowedModules.includes("tasks-admin")
+        );
       }
       if (pageId === "attendance-live" || pageId === "attendance-reports") {
         if (user.role === "ADMIN" || allowedModules.includes("attendance-admin")) return true;
@@ -521,13 +517,8 @@ function App() {
         { id: "attendance-live", label: "Live Tracker" },
         { id: "workplace-settings", label: "Workplace Settings" },
       ] },
-      { id: "tasks-menu", label: "Tasks", icon: ListTodo, type: "group", items: [
-        { id: "my-tasks", label: "My Tasks" },
-        { id: "team-tasks", label: "Team Tasks" },
-        { id: "my-reviews", label: "My Reviews" },
-        { id: "all-tasks", label: "All Tasks" },
-        { id: "task-settings", label: "Task Settings" },
-      ] },
+      { id: "tasks", label: "Tasks", icon: ListTodo, type: "single" },
+      { id: "task-settings", label: "Task Settings", icon: Settings, type: "single" },
       { id: "personal-loans", label: "Loans & Help", icon: HandCoins, type: "single" },
       { id: "general-expenses", label: "Office Expenses", icon: Wallet, type: "single" },
       { id: "service-expenses", label: "Turnkey Common Expenses", icon: ReceiptText, type: "single" },
@@ -540,13 +531,9 @@ function App() {
 
     const filterSub = (sub) => {
       if (sub.id === "team-approvals") return isAllowedPage("team-approvals");
-      if (sub.id === "team-tasks") return isAllowedPage("team-tasks");
       if (sub.id === "attendance-live") return isAllowedPage("attendance-live");
       if (sub.id === "attendance-reports") return isAllowedPage("attendance-reports");
       if (user.role === "ADMIN" && sub.id === "team-approvals") return false;
-      if (user.role === "ADMIN" && sub.id === "team-tasks") {
-        return !!user.has_direct_reports;
-      }
       if (user.role === "ADMIN") return true;
       return isAllowedPage(sub.id);
     };
@@ -570,6 +557,36 @@ function App() {
       });
   }, [user, isAllowedPage]);
 
+  // Shared task links (?task=AEM-12) open Tasks so the detail panel can resolve the code.
+  useEffect(() => {
+    if (!user || !isAllowedPage("tasks")) return;
+    let taskRef = "";
+    try {
+      taskRef = new URLSearchParams(window.location.search).get("task") || "";
+    } catch {
+      return;
+    }
+    if (!taskRef) return;
+    if (currentPage === "tasks") return;
+    // Migrate legacy task page ids stored in page-history
+    if (["my-tasks", "team-tasks", "my-reviews", "all-tasks"].includes(currentPage)) {
+      setPageHistory((prev) => [...prev.slice(0, -1), "tasks"]);
+      return;
+    }
+    setPageHistory((prev) => {
+      const last = prev[prev.length - 1];
+      if (last === "tasks") return prev;
+      return [...prev, "tasks"];
+    });
+  }, [user, currentPage, isAllowedPage]);
+
+  // Migrate old task menu pages → single Tasks page
+  useEffect(() => {
+    if (["my-tasks", "team-tasks", "my-reviews", "all-tasks"].includes(currentPage)) {
+      setPageHistory((prev) => [...prev.slice(0, -1), "tasks"]);
+    }
+  }, [currentPage]);
+
   const isCollapsed = collapsed && !hovering;
 
   const renderContent = () => {
@@ -589,6 +606,7 @@ function App() {
             refreshTrigger={refreshTrigger}
             onNavigate={handleNavigate}
             showAttendanceWidget={isAllowedPage("my-attendance")}
+            showTasksWidget={isAllowedPage("tasks")}
           />
         </PageWrapper>
         <PageWrapper id="global-search" currentPage={currentPage} allowed={isAllowedPage('global-search')}>
@@ -622,10 +640,7 @@ function App() {
         <PageWrapper id="attendance-reports" currentPage={currentPage} allowed={isAllowedPage('attendance-reports')}><AttendanceReports {...commonProps} /></PageWrapper>
         <PageWrapper id="attendance-live" currentPage={currentPage} allowed={isAllowedPage('attendance-live')}><LiveTracker {...commonProps} /></PageWrapper>
         <PageWrapper id="workplace-settings" currentPage={currentPage} allowed={isAllowedPage('workplace-settings')}><WorkplaceSettings {...commonProps} /></PageWrapper>
-        <PageWrapper id="my-tasks" currentPage={currentPage} allowed={isAllowedPage('my-tasks')}><MyTasks {...commonProps} /></PageWrapper>
-        <PageWrapper id="team-tasks" currentPage={currentPage} allowed={isAllowedPage('team-tasks')}><TeamTasks {...commonProps} /></PageWrapper>
-        <PageWrapper id="my-reviews" currentPage={currentPage} allowed={isAllowedPage('my-reviews')}><MyReviews {...commonProps} /></PageWrapper>
-        <PageWrapper id="all-tasks" currentPage={currentPage} allowed={isAllowedPage('all-tasks')}><AllTasks {...commonProps} /></PageWrapper>
+        <PageWrapper id="tasks" currentPage={currentPage} allowed={isAllowedPage('tasks')}><Tasks {...commonProps} /></PageWrapper>
         <PageWrapper id="task-settings" currentPage={currentPage} allowed={isAllowedPage('task-settings')}><TaskSettings {...commonProps} /></PageWrapper>
       </>
     );

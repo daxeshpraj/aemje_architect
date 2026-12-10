@@ -80,9 +80,46 @@ _PATCHABLE = (
     "due_at",
     "recurrence",
     "project_id",
-    "review_status",
+    # review_status is server-managed (send-for-review / review / Done rules)
 )
 _REVIEWER_ONLY_FIELDS = frozenset({"status_id"})
+
+
+def _status_is_completion(st: Optional[TaskStatus]) -> bool:
+    if st is None:
+        return False
+    return bool(st.is_done or st.automation == TaskAutomation.COMPLETION)
+
+
+def _can_send_for_checking(user, task: Task) -> bool:
+    """Assignee or creator may send; the reviewer never can."""
+    if not task.reviewer_id:
+        return False
+    uid = user.id
+    if uid == task.reviewer_id:
+        return False
+    return uid == task.assignee_id or uid == task.created_by
+
+
+async def _apply_send_for_checking(
+    session: AsyncSession, task: Task, *, actor_id: str
+) -> None:
+    if not task.reviewer_id:
+        raise HTTPException(status_code=400, detail="Task has no reviewer")
+    if task.reviewer_id == task.assignee_id:
+        raise HTTPException(
+            status_code=400, detail="Reviewer must differ from assignee"
+        )
+    if task.review_status == TaskReviewStatus.SENT:
+        return
+    task.review_status = TaskReviewStatus.SENT
+    await _add_activity(
+        session,
+        task_id=task.id,
+        actor_id=actor_id,
+        type=TaskActivityType.REVIEW_SENT,
+        to_value=TaskReviewStatus.SENT.value,
+    )
 
 
 def _touch(row) -> None:
@@ -192,7 +229,10 @@ async def _completion_status(session: AsyncSession) -> TaskStatus:
 
 async def _in_progress_status(session: AsyncSession) -> TaskStatus:
     result = await session.execute(
-        select(TaskStatus).where(TaskStatus.name == "In-Progress").limit(1)
+        select(TaskStatus)
+        .where(TaskStatus.name.in_(("Doing", "In-Progress")))
+        .order_by(TaskStatus.sort_order)
+        .limit(1)
     )
     row = result.scalar_one_or_none()
     if row is not None:
@@ -208,7 +248,7 @@ async def _in_progress_status(session: AsyncSession) -> TaskStatus:
     )
     row = result.scalar_one_or_none()
     if row is None:
-        raise HTTPException(status_code=500, detail="No In-Progress status configured")
+        raise HTTPException(status_code=500, detail="No Doing status configured")
     return row
 
 
@@ -429,8 +469,8 @@ async def _apply_completion_side_effects(
     old_status: Optional[TaskStatus],
 ) -> Optional[Task]:
     """Set/clear completed_at; spawn next recurring instance when newly completed."""
-    was_done = bool(old_status and (old_status.is_done or old_status.automation == TaskAutomation.COMPLETION))
-    now_done = bool(new_status.is_done or new_status.automation == TaskAutomation.COMPLETION)
+    was_done = _status_is_completion(old_status)
+    now_done = _status_is_completion(new_status)
     spawned: Optional[Task] = None
 
     if now_done and not was_done:
@@ -439,6 +479,19 @@ async def _apply_completion_side_effects(
         spawned = await _spawn_recurrence(session, task, actor_id=actor_id)
     elif was_done and not now_done:
         task.completed_at = None
+        # Re-opening clears check badge (RETURNED / APPROVED / SENT → NONE)
+        if task.review_status != TaskReviewStatus.NONE:
+            old_rs = task.review_status
+            task.review_status = TaskReviewStatus.NONE
+            await _add_activity(
+                session,
+                task_id=task.id,
+                actor_id=actor_id,
+                type=TaskActivityType.FIELD_CHANGED,
+                field="review_status",
+                from_value=old_rs.value if hasattr(old_rs, "value") else str(old_rs),
+                to_value=TaskReviewStatus.NONE.value,
+            )
 
     return spawned
 
@@ -606,11 +659,13 @@ async def _scoped_tasks(
         if not is_admin:
             raise HTTPException(status_code=403, detail="Not enough permissions")
     elif scope == "my":
+        # Assigned to me
+        stmt = stmt.where(Task.assignee_id == current_user.id)
+    elif scope == "created":
+        # Created by me, assigned to someone else
         stmt = stmt.where(
-            or_(
-                Task.assignee_id == current_user.id,
-                Task.created_by == current_user.id,
-            )
+            Task.created_by == current_user.id,
+            Task.assignee_id != current_user.id,
         )
     elif scope == "reviews":
         stmt = stmt.where(
@@ -625,7 +680,7 @@ async def _scoped_tasks(
     else:
         raise HTTPException(
             status_code=400,
-            detail="Invalid scope. Use my, reviews, team, or all",
+            detail="Invalid scope. Use my, created, reviews, team, or all",
         )
 
     result = await session.execute(stmt)
@@ -663,12 +718,12 @@ async def list_tasks(
         if not is_admin:
             raise HTTPException(status_code=403, detail="Not enough permissions")
     elif scope == "my":
-        conditions.append(
-            or_(
-                Task.assignee_id == current_user.id,
-                Task.created_by == current_user.id,
-            )
-        )
+        # Assigned to me
+        conditions.append(Task.assignee_id == current_user.id)
+    elif scope == "created":
+        # Created by me, assigned to someone else
+        conditions.append(Task.created_by == current_user.id)
+        conditions.append(Task.assignee_id != current_user.id)
     elif scope == "reviews":
         conditions.append(Task.reviewer_id == current_user.id)
         conditions.append(Task.review_status == TaskReviewStatus.SENT)
@@ -680,7 +735,7 @@ async def list_tasks(
     else:
         raise HTTPException(
             status_code=400,
-            detail="Invalid scope. Use my, reviews, team, or all",
+            detail="Invalid scope. Use my, created, reviews, team, or all",
         )
 
     if status_id:
@@ -1138,6 +1193,8 @@ async def update_task(
     data = body.model_dump(exclude_unset=True)
     reminders_set = "reminders" in data
     reminders_val = data.pop("reminders", None) if reminders_set else None
+    # Clients cannot set review_status directly
+    data.pop("review_status", None)
 
     if status_only and not full:
         disallowed = set(data.keys()) - _REVIEWER_ONLY_FIELDS
@@ -1178,6 +1235,61 @@ async def update_task(
             status_code=400, detail="Reviewer must differ from assignee"
         )
 
+    # Handle Done / reopen rules before applying status (may convert to send-for-checking).
+    pending_status_id = data.pop("status_id", None) if "status_id" in data else None
+    converted_to_checking = False
+
+    if pending_status_id is not None and pending_status_id != task.status_id:
+        new_status = statuses.get(pending_status_id)
+        if new_status is None:
+            raise HTTPException(status_code=400, detail="status not found")
+        was_done = _status_is_completion(old_status)
+        now_done = _status_is_completion(new_status)
+        effective_reviewer = reviewer_id  # after assignee/reviewer field validation
+
+        if now_done and not was_done and effective_reviewer:
+            is_admin = await _is_tasks_admin(session, current_user)
+            if is_admin:
+                # Admin Done counts as approval (activity added after status apply)
+                data["status_id"] = pending_status_id
+            elif current_user.id == effective_reviewer:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Use Approve to mark this done — you are the checker",
+                )
+            elif (
+                current_user.id != effective_reviewer
+                and (
+                    current_user.id == assignee_id
+                    or current_user.id == task.created_by
+                )
+            ):
+                # Assignee/creator: convert Done → send for checking
+                converted_to_checking = True
+            else:
+                raise HTTPException(
+                    status_code=403,
+                    detail="This task needs checking before it can be marked done",
+                )
+        else:
+            data["status_id"] = pending_status_id
+
+    admin_approved = False
+    if (
+        pending_status_id is not None
+        and not converted_to_checking
+        and "status_id" in data
+    ):
+        new_status = statuses.get(data["status_id"])
+        if (
+            new_status
+            and _status_is_completion(new_status)
+            and not _status_is_completion(old_status)
+            and reviewer_id
+            and await _is_tasks_admin(session, current_user)
+        ):
+            admin_approved = True
+
     for field, new_val in data.items():
         if field not in _PATCHABLE:
             continue
@@ -1216,6 +1328,35 @@ async def update_task(
                 from_value=_as_str(old_val),
                 to_value=_as_str(new_val),
             )
+
+    if converted_to_checking:
+        # Re-check with possibly updated assignee/reviewer
+        if not _can_send_for_checking(current_user, task):
+            raise HTTPException(
+                status_code=403,
+                detail="Only the person assigned or who created it can send for checking",
+            )
+        await _apply_send_for_checking(
+            session, task, actor_id=current_user.id
+        )
+        _touch(task)
+        session.add(task)
+        await session.commit()
+        return await _task_detail(session, task.id)
+
+    if admin_approved:
+        old_rs = task.review_status
+        task.review_status = TaskReviewStatus.APPROVED
+        await _add_activity(
+            session,
+            task_id=task.id,
+            actor_id=current_user.id,
+            type=TaskActivityType.REVIEW_DECIDED,
+            field="review_status",
+            from_value=old_rs.value if hasattr(old_rs, "value") else str(old_rs),
+            to_value=TaskReviewStatus.APPROVED.value,
+            comment_text="approved by admin",
+        )
 
     if "status_id" in data:
         new_status = statuses.get(task.status_id)
@@ -1584,21 +1725,23 @@ async def send_for_review(
     current_user=Depends(get_current_user),
 ):
     task = await _get_task_or_404(session, task_id)
-    await _require_full_edit(session, current_user, task)
     if not task.reviewer_id:
         raise HTTPException(status_code=400, detail="Task has no reviewer")
     if task.reviewer_id == task.assignee_id:
         raise HTTPException(
             status_code=400, detail="Reviewer must differ from assignee"
         )
-    task.review_status = TaskReviewStatus.SENT
-    await _add_activity(
-        session,
-        task_id=task.id,
-        actor_id=current_user.id,
-        type=TaskActivityType.REVIEW_SENT,
-        to_value=TaskReviewStatus.SENT.value,
-    )
+    if current_user.id == task.reviewer_id:
+        raise HTTPException(
+            status_code=403,
+            detail="The checker cannot send this for checking",
+        )
+    if not _can_send_for_checking(current_user, task):
+        raise HTTPException(
+            status_code=403,
+            detail="Only the person assigned or who created it can send for checking",
+        )
+    await _apply_send_for_checking(session, task, actor_id=current_user.id)
     _touch(task)
     session.add(task)
     await session.commit()
@@ -1656,6 +1799,11 @@ async def review_task(
         )
         await _spawn_recurrence(session, task, actor_id=current_user.id)
     elif decision in ("RETURN", "RETURNED"):
+        reason = (body.comment or "").strip()
+        if not reason:
+            raise HTTPException(
+                status_code=400, detail="Please give a reason when sending back"
+            )
         in_prog = await _in_progress_status(session)
         task.status_id = in_prog.id
         task.review_status = TaskReviewStatus.RETURNED
@@ -1668,7 +1816,7 @@ async def review_task(
             field="review_status",
             from_value=TaskReviewStatus.SENT.value,
             to_value=TaskReviewStatus.RETURNED.value,
-            comment_text=body.comment,
+            comment_text=reason,
         )
         await _add_activity(
             session,

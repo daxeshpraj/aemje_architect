@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import axios from "axios";
 import { toast } from "sonner";
-import { Loader2, Plus, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Loader2, Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -22,12 +22,13 @@ import {
 } from "@/components/ui/select";
 import {
   API,
-  PRIORITY_OPTIONS,
   RECURRENCE_OPTIONS,
-  formatDetail,
+  SIMPLE_PRIORITIES,
+  formatAxiosError,
   getStoredUser,
   istLocalToUtcIso,
   istParts,
+  todayIstYmd,
 } from "./taskUtils";
 
 const emptyForm = (userId) => ({
@@ -35,8 +36,8 @@ const emptyForm = (userId) => ({
   description: "",
   assignee_id: userId || "",
   reviewer_id: "",
-  due_date: "",
-  due_time: "18:00",
+  due_date: todayIstYmd(),
+  due_time: "",
   priority: "MEDIUM",
   rank: 50,
   recurrence: "NONE",
@@ -55,11 +56,12 @@ export default function TaskFormModal({
   templates,
   onSaved,
 }) {
-  const user = getStoredUser();
+  const [user] = useState(() => getStoredUser());
   const [form, setForm] = useState(() => emptyForm(user?.id));
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(false);
   const [newItem, setNewItem] = useState("");
+  const [moreOpen, setMoreOpen] = useState(false);
 
   const isEdit = Boolean(taskId);
 
@@ -68,6 +70,7 @@ export default function TaskFormModal({
     if (!taskId) {
       setForm(emptyForm(user?.id));
       setNewItem("");
+      setMoreOpen(false);
       return;
     }
     let cancelled = false;
@@ -78,14 +81,16 @@ export default function TaskFormModal({
         if (cancelled) return;
         const t = res.data;
         const due = istParts(t.due_at);
+        const pri =
+          t.priority === "CRITICAL" || t.priority === "HIGH" ? "HIGH" : t.priority || "MEDIUM";
         setForm({
           title: t.title || "",
           description: t.description || "",
           assignee_id: t.assignee_id || user?.id || "",
           reviewer_id: t.reviewer_id || "",
           due_date: due.date,
-          due_time: due.time || "18:00",
-          priority: t.priority || "MEDIUM",
+          due_time: due.time || "",
+          priority: pri === "LOW" || pri === "MEDIUM" || pri === "HIGH" ? pri : "MEDIUM",
           rank: t.rank ?? 50,
           recurrence: t.recurrence || "NONE",
           project_id: t.project_id || "",
@@ -100,8 +105,18 @@ export default function TaskFormModal({
             return { date: p.date, time: p.time || "09:00" };
           }),
         });
+        setMoreOpen(
+          !!(
+            t.reviewer_id ||
+            t.project_id ||
+            t.description ||
+            (t.checklist || []).length ||
+            t.recurrence !== "NONE" ||
+            (t.reminders || []).length
+          )
+        );
       } catch (e) {
-        toast.error(formatDetail(e.response?.data?.detail) || "Failed to load task");
+        toast.error(formatAxiosError(e, "Could not load task"));
         onOpenChange(false);
       } finally {
         if (!cancelled) setLoading(false);
@@ -139,24 +154,18 @@ export default function TaskFormModal({
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (!form.title.trim()) {
-      toast.error("Title is required");
+      toast.error("Please enter a title");
       return;
     }
     if (form.reviewer_id && form.reviewer_id === form.assignee_id) {
-      toast.error("Reviewer must differ from assignee");
-      return;
-    }
-    const rank = Number(form.rank);
-    if (!Number.isFinite(rank) || rank < 1 || rank > 99) {
-      toast.error("Rank must be 1–99");
+      toast.error("Who checks it must be someone else");
       return;
     }
 
     const due_at = form.due_date
-      ? istLocalToUtcIso(form.due_date, form.due_time || "00:00")
+      ? istLocalToUtcIso(form.due_date, form.due_time || "18:00")
       : null;
 
-    // ISO UTC strings ending in Z (same shape as API / manual test).
     const reminders = (form.reminders || [])
       .filter((r) => r.date)
       .map((r) => istLocalToUtcIso(r.date, r.time || "09:00"))
@@ -168,12 +177,11 @@ export default function TaskFormModal({
       assignee_id: form.assignee_id || user?.id,
       reviewer_id: form.reviewer_id || null,
       priority: form.priority,
-      rank,
+      rank: 50,
       recurrence: form.recurrence,
       project_id: form.project_id || null,
       due_at,
     };
-    // Optional on create; on edit always send (replace semantics, incl. clear).
     if (isEdit || reminders.length > 0) {
       payload.reminders = reminders;
     }
@@ -183,11 +191,11 @@ export default function TaskFormModal({
       let id = taskId;
       if (isEdit) {
         await axios.patch(`${API}/tasks/${taskId}`, payload);
-        toast.success("Task updated");
+        toast.success("Saved");
       } else {
         const res = await axios.post(`${API}/tasks`, payload);
         id = res.data.id;
-        toast.success(`Created ${res.data.code}`);
+        toast.success("Task added");
         if (form.template_id) {
           await axios.post(`${API}/tasks/${id}/checklist/import`, {
             template_id: form.template_id,
@@ -202,9 +210,6 @@ export default function TaskFormModal({
       }
 
       if (isEdit) {
-        const existingIds = new Set(
-          form.checklist.filter((c) => c.id).map((c) => c.id)
-        );
         for (const item of form.checklist) {
           if (item.id) continue;
           if (!item.text?.trim()) continue;
@@ -212,13 +217,12 @@ export default function TaskFormModal({
             text: item.text.trim(),
           });
         }
-        void existingIds;
       }
 
       onSaved?.(id);
       onOpenChange(false);
     } catch (err) {
-      toast.error(formatDetail(err.response?.data?.detail) || "Save failed");
+      toast.error(formatAxiosError(err, "Could not save"));
     } finally {
       setSaving(false);
     }
@@ -226,7 +230,7 @@ export default function TaskFormModal({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[90vh] max-w-lg overflow-y-auto">
+      <DialogContent className="max-h-[92vh] max-w-lg overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{isEdit ? "Edit task" : "New task"}</DialogTitle>
         </DialogHeader>
@@ -240,299 +244,310 @@ export default function TaskFormModal({
               <Label htmlFor="task-title">Title</Label>
               <Input
                 id="task-title"
+                className="min-h-11 text-base sm:text-sm"
                 value={form.title}
                 onChange={(e) => setField("title", e.target.value)}
+                placeholder="What needs doing?"
                 required
               />
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <Label>Assignee</Label>
-                <Select
-                  value={form.assignee_id || undefined}
-                  onValueChange={(v) => setField("assignee_id", v)}
-                >
-                  <SelectTrigger>
-                    <SelectValue placeholder="Assignee" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {(users || []).map((u) => (
-                      <SelectItem key={u.id} value={u.id}>
-                        {u.name || u.full_name || u.username}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="space-y-1.5">
-                <Label>Reviewer</Label>
-                <Select
-                  value={form.reviewer_id || "__none__"}
-                  onValueChange={(v) =>
-                    setField("reviewer_id", v === "__none__" ? "" : v)
-                  }
-                >
-                  <SelectTrigger>
-                    <SelectValue placeholder="None" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="__none__">None</SelectItem>
-                    {reviewerOptions.map((u) => (
-                      <SelectItem key={u.id} value={u.id}>
-                        {u.name || u.full_name || u.username}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <Label>Due date (IST)</Label>
-                <Input
-                  type="date"
-                  value={form.due_date}
-                  onChange={(e) => setField("due_date", e.target.value)}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label>Due time (IST)</Label>
-                <Input
-                  type="time"
-                  value={form.due_time}
-                  onChange={(e) => setField("due_time", e.target.value)}
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-3 gap-3">
-              <div className="space-y-1.5">
-                <Label>Priority</Label>
-                <Select
-                  value={form.priority}
-                  onValueChange={(v) => setField("priority", v)}
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {PRIORITY_OPTIONS.map((p) => (
-                      <SelectItem key={p} value={p}>
-                        {p}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="space-y-1.5">
-                <Label>Rank (1–99)</Label>
-                <Input
-                  type="number"
-                  min={1}
-                  max={99}
-                  value={form.rank}
-                  onChange={(e) => setField("rank", e.target.value)}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label>Repeats</Label>
-                <Select
-                  value={form.recurrence}
-                  onValueChange={(v) => setField("recurrence", v)}
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {RECURRENCE_OPTIONS.map((o) => (
-                      <SelectItem key={o.value} value={o.value}>
-                        {o.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
-
             <div className="space-y-1.5">
-              <Label>Project</Label>
+              <Label>Assign to</Label>
               <Select
-                value={form.project_id || "__none__"}
-                onValueChange={(v) =>
-                  setField("project_id", v === "__none__" ? "" : v)
-                }
+                value={form.assignee_id || undefined}
+                onValueChange={(v) => setField("assignee_id", v)}
               >
-                <SelectTrigger>
-                  <SelectValue placeholder="None" />
+                <SelectTrigger className="min-h-11">
+                  <SelectValue placeholder="Pick a person" />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="__none__">None</SelectItem>
-                  {(projects || []).map((p) => (
-                    <SelectItem key={p.id} value={p.id}>
-                      {p.name}
+                  {(users || []).map((u) => (
+                    <SelectItem key={u.id} value={u.id}>
+                      {u.name || u.full_name || u.username}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
             </div>
 
-            <div className="space-y-1.5">
-              <Label>Description</Label>
-              <Textarea
-                rows={3}
-                value={form.description}
-                onChange={(e) => setField("description", e.target.value)}
-              />
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label>Due date</Label>
+                <Input
+                  type="date"
+                  className="min-h-11"
+                  value={form.due_date}
+                  onChange={(e) => setField("due_date", e.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label>Time (optional)</Label>
+                <Input
+                  type="time"
+                  className="min-h-11"
+                  value={form.due_time}
+                  onChange={(e) => setField("due_time", e.target.value)}
+                />
+              </div>
             </div>
 
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <Label>Reminders (IST)</Label>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() =>
-                    setForm((prev) => ({
-                      ...prev,
-                      reminders: [
-                        ...prev.reminders,
-                        { date: "", time: "09:00" },
-                      ],
-                    }))
-                  }
-                >
-                  <Plus className="mr-1 h-3.5 w-3.5" />
-                  Add
-                </Button>
-              </div>
-              {(form.reminders || []).map((rem, idx) => (
-                <div key={`rem-${idx}`} className="flex items-end gap-2">
-                  <div className="flex-1 space-y-1">
-                    <Label className="text-xs">Date</Label>
-                    <Input
-                      type="date"
-                      value={rem.date}
-                      onChange={(e) => {
-                        const date = e.target.value;
-                        setForm((prev) => {
-                          const reminders = [...prev.reminders];
-                          reminders[idx] = { ...reminders[idx], date };
-                          return { ...prev, reminders };
-                        });
-                      }}
-                    />
-                  </div>
-                  <div className="w-28 space-y-1">
-                    <Label className="text-xs">Time</Label>
-                    <Input
-                      type="time"
-                      value={rem.time || "09:00"}
-                      onChange={(e) => {
-                        const time = e.target.value;
-                        setForm((prev) => {
-                          const reminders = [...prev.reminders];
-                          reminders[idx] = { ...reminders[idx], time };
-                          return { ...prev, reminders };
-                        });
-                      }}
-                    />
-                  </div>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="h-9 w-9"
-                    onClick={() =>
-                      setForm((prev) => ({
-                        ...prev,
-                        reminders: prev.reminders.filter((_, i) => i !== idx),
-                      }))
+            <div className="space-y-1.5">
+              <Label>Priority</Label>
+              <Select
+                value={form.priority}
+                onValueChange={(v) => setField("priority", v)}
+              >
+                <SelectTrigger className="min-h-11">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {SIMPLE_PRIORITIES.map((p) => (
+                    <SelectItem key={p.value} value={p.value}>
+                      {p.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <button
+              type="button"
+              className="flex w-full items-center gap-2 rounded-md py-2 text-left text-sm font-medium text-gray-700 dark:text-gray-200"
+              onClick={() => setMoreOpen((v) => !v)}
+            >
+              {moreOpen ? (
+                <ChevronDown className="h-4 w-4" />
+              ) : (
+                <ChevronRight className="h-4 w-4" />
+              )}
+              More options
+            </button>
+
+            {moreOpen && (
+              <div className="space-y-4 rounded-lg border border-gray-200 p-3 dark:border-gray-700">
+                <div className="space-y-1.5">
+                  <Label>Who checks it?</Label>
+                  <Select
+                    value={form.reviewer_id || "__none__"}
+                    onValueChange={(v) =>
+                      setField("reviewer_id", v === "__none__" ? "" : v)
                     }
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
+                    <SelectTrigger className="min-h-11">
+                      <SelectValue placeholder="Nobody" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__none__">Nobody</SelectItem>
+                      {reviewerOptions.map((u) => (
+                        <SelectItem key={u.id} value={u.id}>
+                          {u.name || u.full_name || u.username}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                 </div>
-              ))}
-            </div>
 
-            <div className="space-y-2">
-              <Label>Checklist</Label>
-              {!isEdit && (
-                <Select
-                  value={form.template_id || "__none__"}
-                  onValueChange={(v) =>
-                    setField("template_id", v === "__none__" ? "" : v)
-                  }
-                >
-                  <SelectTrigger>
-                    <SelectValue placeholder="Import from template" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="__none__">No template</SelectItem>
-                    {(templates || []).map((t) => (
-                      <SelectItem key={t.id} value={t.id}>
-                        {t.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              )}
-              <ul className="space-y-1">
-                {form.checklist.map((item, idx) => (
-                  <li
-                    key={item.id || `new-${idx}`}
-                    className="flex items-center gap-2 text-sm"
+                <div className="space-y-1.5">
+                  <Label>Project</Label>
+                  <Select
+                    value={form.project_id || "__none__"}
+                    onValueChange={(v) =>
+                      setField("project_id", v === "__none__" ? "" : v)
+                    }
                   >
-                    <span className="flex-1 truncate text-gray-800 dark:text-gray-200">
-                      {item.text}
-                    </span>
-                    {!item.id && (
+                    <SelectTrigger className="min-h-11">
+                      <SelectValue placeholder="None" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__none__">None</SelectItem>
+                      {(projects || []).map((p) => (
+                        <SelectItem key={p.id} value={p.id}>
+                          {p.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label>Notes</Label>
+                  <Textarea
+                    rows={3}
+                    value={form.description}
+                    onChange={(e) => setField("description", e.target.value)}
+                    placeholder="Extra details…"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label>Repeat</Label>
+                  <Select
+                    value={form.recurrence}
+                    onValueChange={(v) => setField("recurrence", v)}
+                  >
+                    <SelectTrigger className="min-h-11">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {RECURRENCE_OPTIONS.map((o) => (
+                        <SelectItem key={o.value} value={o.value}>
+                          {o.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <Label>Reminder</Label>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() =>
+                        setForm((prev) => ({
+                          ...prev,
+                          reminders: [
+                            ...prev.reminders,
+                            { date: todayIstYmd(), time: "09:00" },
+                          ],
+                        }))
+                      }
+                    >
+                      <Plus className="mr-1 h-3.5 w-3.5" />
+                      Add
+                    </Button>
+                  </div>
+                  {(form.reminders || []).map((rem, idx) => (
+                    <div key={`rem-${idx}`} className="flex items-end gap-2">
+                      <Input
+                        type="date"
+                        className="min-h-11 flex-1"
+                        value={rem.date}
+                        onChange={(e) => {
+                          const date = e.target.value;
+                          setForm((prev) => {
+                            const reminders = [...prev.reminders];
+                            reminders[idx] = { ...reminders[idx], date };
+                            return { ...prev, reminders };
+                          });
+                        }}
+                      />
+                      <Input
+                        type="time"
+                        className="min-h-11 w-28"
+                        value={rem.time || "09:00"}
+                        onChange={(e) => {
+                          const time = e.target.value;
+                          setForm((prev) => {
+                            const reminders = [...prev.reminders];
+                            reminders[idx] = { ...reminders[idx], time };
+                            return { ...prev, reminders };
+                          });
+                        }}
+                      />
                       <Button
                         type="button"
                         variant="ghost"
                         size="icon"
-                        className="h-7 w-7"
-                        onClick={() => removeChecklistLine(idx)}
+                        className="h-11 w-11"
+                        onClick={() =>
+                          setForm((prev) => ({
+                            ...prev,
+                            reminders: prev.reminders.filter((_, i) => i !== idx),
+                          }))
+                        }
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        <Trash2 className="h-4 w-4" />
                       </Button>
-                    )}
-                  </li>
-                ))}
-              </ul>
-              <div className="flex gap-2">
-                <Input
-                  placeholder="Add checklist item"
-                  value={newItem}
-                  onChange={(e) => setNewItem(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      addChecklistLine();
-                    }
-                  }}
-                />
-                <Button type="button" variant="outline" onClick={addChecklistLine}>
-                  <Plus className="h-4 w-4" />
-                </Button>
-              </div>
-            </div>
+                    </div>
+                  ))}
+                </div>
 
-            <DialogFooter>
+                <div className="space-y-2">
+                  <Label>Checklist</Label>
+                  {!isEdit && (templates || []).length > 0 && (
+                    <Select
+                      value={form.template_id || "__none__"}
+                      onValueChange={(v) =>
+                        setField("template_id", v === "__none__" ? "" : v)
+                      }
+                    >
+                      <SelectTrigger className="min-h-11">
+                        <SelectValue placeholder="Use a template" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="__none__">No template</SelectItem>
+                        {(templates || []).map((t) => (
+                          <SelectItem key={t.id} value={t.id}>
+                            {t.name}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  )}
+                  <ul className="space-y-1">
+                    {form.checklist.map((item, idx) => (
+                      <li
+                        key={item.id || `new-${idx}`}
+                        className="flex items-center gap-2 text-sm"
+                      >
+                        <span className="flex-1 truncate">{item.text}</span>
+                        {!item.id && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="h-9 w-9"
+                            onClick={() => removeChecklistLine(idx)}
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </Button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                  <div className="flex gap-2">
+                    <Input
+                      className="min-h-11"
+                      placeholder="Add a checklist step"
+                      value={newItem}
+                      onChange={(e) => setNewItem(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          addChecklistLine();
+                        }
+                      }}
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="min-h-11"
+                      onClick={addChecklistLine}
+                    >
+                      <Plus className="h-4 w-4" />
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <DialogFooter className="gap-2 sm:gap-0">
               <Button
                 type="button"
                 variant="outline"
+                className="min-h-11"
                 onClick={() => onOpenChange(false)}
                 disabled={saving}
               >
                 Cancel
               </Button>
-              <Button type="submit" disabled={saving}>
+              <Button type="submit" className="min-h-11" disabled={saving}>
                 {saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                {isEdit ? "Save" : "Create"}
+                {isEdit ? "Save" : "Add task"}
               </Button>
             </DialogFooter>
           </form>

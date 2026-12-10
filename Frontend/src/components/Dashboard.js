@@ -1,16 +1,24 @@
 import { useState, useEffect } from "react";
 import axios from "axios";
-import { DollarSign, TrendingUp, Briefcase, Users, Calendar, Filter, X, RefreshCcw, MessageSquare, ShieldCheck } from "lucide-react";
+import { DollarSign, TrendingUp, Briefcase, Users, Calendar, Filter, X, RefreshCcw, MessageSquare, ShieldCheck, ListTodo } from "lucide-react";
 import AttendanceWidget from "@/components/attendance/AttendanceWidget";
+import { todayIstYmd } from "@/components/tasks/taskUtils";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
 
-const Dashboard = ({ refreshTrigger, onNavigate, showAttendanceWidget = false }) => {
+const Dashboard = ({
+  refreshTrigger,
+  onNavigate,
+  showAttendanceWidget = false,
+  showTasksWidget = false,
+}) => {
   const [analytics, setAnalytics] = useState(null);
   const [loading, setLoading] = useState(true);
   const [year, setYear] = useState(new Date().getFullYear());
   const [selectedMonths, setSelectedMonths] = useState([]);
+  const [todayTaskCount, setTodayTaskCount] = useState(0);
+  const [overdueTaskCount, setOverdueTaskCount] = useState(0);
 
   const months = [
     { id: 1, name: 'Jan' }, { id: 2, name: 'Feb' }, { id: 3, name: 'Mar' },
@@ -22,6 +30,54 @@ const Dashboard = ({ refreshTrigger, onNavigate, showAttendanceWidget = false })
   useEffect(() => {
     fetchAnalytics();
   }, [refreshTrigger, year, selectedMonths]);
+
+  useEffect(() => {
+    if (!showTasksWidget) {
+      setTodayTaskCount(0);
+      setOverdueTaskCount(0);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      const today = todayIstYmd();
+      try {
+        const [td, od] = await Promise.all([
+          axios.get(`${API}/tasks`, {
+            params: {
+              scope: "my",
+              due_from: today,
+              due_to: today,
+              page_size: 1,
+              sort: "due_at",
+            },
+          }),
+          axios.get(`${API}/tasks`, {
+            params: {
+              scope: "my",
+              overdue: true,
+              page_size: 1,
+              sort: "due_at",
+            },
+          }),
+        ]);
+        if (cancelled) return;
+        setTodayTaskCount(td.data.total || 0);
+        setOverdueTaskCount(od.data.total || 0);
+      } catch {
+        if (!cancelled) {
+          setTodayTaskCount(0);
+          setOverdueTaskCount(0);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [showTasksWidget, refreshTrigger]);
+
+  const openTasksFromDashboard = () => {
+    onNavigate?.("tasks");
+  };
 
   const fetchAnalytics = async () => {
     try {
@@ -57,6 +113,27 @@ const Dashboard = ({ refreshTrigger, onNavigate, showAttendanceWidget = false })
   return (
     <div className="space-y-6" data-testid="dashboard">
       {showAttendanceWidget ? <AttendanceWidget /> : null}
+
+      {showTasksWidget && (
+        <button
+          type="button"
+          onClick={openTasksFromDashboard}
+          className="flex w-full items-center gap-3 rounded-lg border border-gray-200 bg-white p-4 text-left shadow-sm transition hover:border-gray-300 dark:border-gray-800 dark:bg-gray-900 dark:hover:border-gray-700"
+        >
+          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-sky-100 dark:bg-sky-900/40">
+            <ListTodo className="h-5 w-5 text-sky-600 dark:text-sky-400" />
+          </div>
+          <div className="min-w-0">
+            <h2 className="text-sm font-semibold text-gray-900 dark:text-white">
+              Today: {todayTaskCount} task{todayTaskCount === 1 ? "" : "s"}
+              {overdueTaskCount > 0
+                ? ` · ${overdueTaskCount} overdue`
+                : ""}
+            </h2>
+            <p className="text-xs text-gray-500">Open your task list</p>
+          </div>
+        </button>
+      )}
 
       {loading ? (
         <div className="flex items-center justify-center h-64">

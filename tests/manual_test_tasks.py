@@ -141,7 +141,14 @@ def main() -> int:
         completion = next(
             (s for s in statuses if s.get("automation") == "COMPLETION"), None
         )
-        in_progress = next((s for s in statuses if s.get("name") == "In-Progress"), None)
+        in_progress = next(
+            (
+                s
+                for s in statuses
+                if s.get("name") in ("Doing", "In-Progress")
+            ),
+            None,
+        )
         record(results, "seed CREATION/COMPLETION", bool(creation and completion))
 
         # --- people / projects pickers (staff) ---
@@ -412,19 +419,39 @@ def main() -> int:
                 str(r.status_code),
             )
 
-        # --- review approve flow ---
-        if task_id and reviewer_id != staff_id:
+        # --- review rules ---
+        if task_id and reviewer_id != staff_id and completion:
+            # Assignee PATCH → Done becomes SENT (not completed)
+            r = requests.patch(
+                f"{BASE}/api/tasks/{task_id}",
+                headers=staff_h,
+                json={"status_id": completion["id"]},
+                timeout=30,
+            )
+            body = r.json() if r.status_code == 200 else {}
+            record(
+                results,
+                "assignee Done → SENT (not completed)",
+                r.status_code == 200
+                and body.get("review_status") == "SENT"
+                and not body.get("completed_at")
+                and body.get("status_id") != completion["id"],
+                f"{r.status_code} rs={body.get('review_status')}",
+            )
+
+            # Reviewer cannot send-for-review
             r = requests.post(
                 f"{BASE}/api/tasks/{task_id}/send-for-review",
-                headers=staff_h,
+                headers=reviewer_h,
                 timeout=30,
             )
             record(
                 results,
-                "send-for-review",
-                r.status_code == 200 and r.json().get("review_status") == "SENT",
+                "reviewer cannot send-for-review",
+                r.status_code == 403,
                 str(r.status_code),
             )
+
             r = requests.get(
                 f"{BASE}/api/tasks",
                 headers=reviewer_h,
@@ -438,6 +465,21 @@ def main() -> int:
                 r.status_code == 200 and task_id in ids,
                 str(r.status_code),
             )
+
+            # Reviewer PATCH Done blocked
+            r = requests.patch(
+                f"{BASE}/api/tasks/{task_id}",
+                headers=reviewer_h,
+                json={"status_id": completion["id"]},
+                timeout=30,
+            )
+            record(
+                results,
+                "reviewer PATCH Done blocked",
+                r.status_code == 403,
+                str(r.status_code),
+            )
+
             r = requests.post(
                 f"{BASE}/api/tasks/{task_id}/review",
                 headers=reviewer_h,
@@ -447,17 +489,34 @@ def main() -> int:
             body = r.json() if r.status_code == 200 else {}
             record(
                 results,
-                "review APPROVE → done",
+                "review APPROVE → Done",
                 r.status_code == 200
                 and body.get("review_status") == "APPROVED"
                 and bool(body.get("completed_at"))
-                and completion
                 and body.get("status_id") == completion["id"],
                 str(r.status_code),
             )
 
+            # Reopen clears review badge
+            if in_progress:
+                r = requests.patch(
+                    f"{BASE}/api/tasks/{task_id}",
+                    headers=staff_h,
+                    json={"status_id": in_progress["id"]},
+                    timeout=30,
+                )
+                body = r.json() if r.status_code == 200 else {}
+                record(
+                    results,
+                    "reopen clears review_status",
+                    r.status_code == 200
+                    and body.get("review_status") == "NONE"
+                    and body.get("completed_at") is None,
+                    f"{r.status_code} rs={body.get('review_status')}",
+                )
+
         # --- return flow on a fresh task ---
-        if reviewer_id != staff_id and creation:
+        if reviewer_id != staff_id and creation and completion:
             due2 = (datetime.now(timezone.utc) + timedelta(days=3)).replace(tzinfo=None)
             r = requests.post(
                 f"{BASE}/api/tasks",
@@ -474,10 +533,18 @@ def main() -> int:
             if t2_id:
                 created_task_ids.append(t2_id)
             if t2_id:
-                requests.post(
-                    f"{BASE}/api/tasks/{t2_id}/send-for-review",
+                # tick/drag equivalent: PATCH Done → SENT
+                r = requests.patch(
+                    f"{BASE}/api/tasks/{t2_id}",
                     headers=staff_h,
+                    json={"status_id": completion["id"]},
                     timeout=30,
+                )
+                record(
+                    results,
+                    "return-task Done → SENT",
+                    r.status_code == 200 and r.json().get("review_status") == "SENT",
+                    str(r.status_code),
                 )
                 r = requests.post(
                     f"{BASE}/api/tasks/{t2_id}/review",
@@ -488,7 +555,7 @@ def main() -> int:
                 body = r.json() if r.status_code == 200 else {}
                 record(
                     results,
-                    "review RETURN → In-Progress",
+                    "review RETURN → Doing + RETURNED",
                     r.status_code == 200
                     and body.get("review_status") == "RETURNED"
                     and body.get("completed_at") is None
@@ -497,6 +564,53 @@ def main() -> int:
                         or body.get("status_id") == in_progress["id"]
                     ),
                     str(r.status_code),
+                )
+
+        # --- admin Done with reviewer → APPROVED ---
+        if (
+            reviewer_id != staff_id
+            and completion
+            and admin_token
+            and admin_me.get("id") != reviewer_id
+        ):
+            due_a = (datetime.now(timezone.utc) + timedelta(days=2)).replace(tzinfo=None)
+            r = requests.post(
+                f"{BASE}/api/tasks",
+                headers=staff_h,
+                json={
+                    "title": "__test_task_admin_done__",
+                    "reviewer_id": reviewer_id,
+                    "due_at": due_a.isoformat() + "Z",
+                },
+                timeout=30,
+            )
+            ta = r.json() if r.status_code == 200 else {}
+            ta_id = ta.get("id")
+            if ta_id:
+                created_task_ids.append(ta_id)
+                r = requests.patch(
+                    f"{BASE}/api/tasks/{ta_id}",
+                    headers=admin_h,
+                    json={"status_id": completion["id"]},
+                    timeout=30,
+                )
+                body = r.json() if r.status_code == 200 else {}
+                acts = body.get("activity") or []
+                admin_note = any(
+                    a.get("type") == "REVIEW_DECIDED"
+                    and a.get("to_value") == "APPROVED"
+                    and (a.get("comment_text") or "").find("admin") >= 0
+                    for a in acts
+                )
+                record(
+                    results,
+                    "admin Done → APPROVED",
+                    r.status_code == 200
+                    and body.get("review_status") == "APPROVED"
+                    and bool(body.get("completed_at"))
+                    and body.get("status_id") == completion["id"]
+                    and admin_note,
+                    f"{r.status_code} rs={body.get('review_status')}",
                 )
 
         # --- recurring next instance ---
