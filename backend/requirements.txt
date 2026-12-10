@@ -25,5 +25,7 @@ numpy
 python-multipart
 jq
 typer
+apscheduler
+tzlocal
 # Removed unused/legacy: motor, pymongo, boto3, requests-oauthlib, cryptography
 

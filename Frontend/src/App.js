@@ -61,6 +61,7 @@ import {
   Clock,
   ListTodo,
 } from "lucide-react";
+import NotificationBell from "@/components/NotificationBell";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 
@@ -157,7 +158,8 @@ const Sidebar = ({
   handleLogout,
   toggleGroup,
   expandedGroups,
-  menuItems
+  menuItems,
+  onNavigate,
 }) => (
   <aside
     onMouseEnter={() => !mobile && setHovering(true)}
@@ -263,6 +265,7 @@ const Sidebar = ({
 
     {/* Bottom Controls */}
     <div className="border-t border-gray-200 dark:border-gray-800 p-2 space-y-1">
+      <NotificationBell onNavigate={onNavigate || handleMenuClick} collapsed={isCollapsed && !mobile} />
       <button
         onClick={() => setDarkMode(!darkMode)}
         title={darkMode ? "Light Mode" : "Dark Mode"}
@@ -646,7 +649,7 @@ function App() {
     );
   };
 
-  const sidebarProps = { isCollapsed, collapsed, setCollapsed, setHovering, darkMode, setDarkMode, currentPage, handleMenuClick, handleLogout, toggleGroup, expandedGroups, menuItems };
+  const sidebarProps = { isCollapsed, collapsed, setCollapsed, setHovering, darkMode, setDarkMode, currentPage, handleMenuClick, handleLogout, toggleGroup, expandedGroups, menuItems, onNavigate: handleNavigate };
 
   if (!user) {
     return (

@@ -20,6 +20,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { refreshNotifications } from "@/lib/notificationAlerts";
 import {
   API,
   RECURRENCE_OPTIONS,
@@ -219,6 +220,7 @@ export default function TaskFormModal({
         }
       }
 
+      refreshNotifications();
       onSaved?.(id);
       onOpenChange(false);
     } catch (err) {

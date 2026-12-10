@@ -1,6 +1,7 @@
 import React, { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import axios from "axios";
 import { toast } from "sonner";
+import { refreshNotifications } from "@/lib/notificationAlerts";
 import {
   CalendarDays,
   ChevronDown,
@@ -300,6 +301,7 @@ export default function MyAttendance() {
         reason: leaveForm.reason || null,
       });
       toast.success("Leave applied");
+      refreshNotifications();
       setLeaveOpen(false);
       load();
     } catch (err) {
@@ -325,6 +327,7 @@ export default function MyAttendance() {
         reason: wfhReason || null,
       });
       toast.success("WFH requested");
+      refreshNotifications();
       setWfhOpen(false);
       load();
     } catch (err) {

@@ -307,6 +307,7 @@ async def _finalize_day_if_past(
         ):
             row.checkout_approval_status = RequestStatus.PENDING
             mutated = True
+            await _notify_checkout_pending(session, staff_id=row.staff_id, day_id=row.id)
         return mutated
 
     _apply_day_summary_from_sessions(row, sessions)
@@ -314,6 +315,7 @@ async def _finalize_day_if_past(
     expected_hours = hours_for_date(policy, day, holiday_dates=day_holidays)
     worked = float(row.worked_minutes or 0.0)
     row.punctuality = compute_punctuality(worked, expected_hours, policy.grace_min)
+    opened_checkout = False
     if (
         policy.checkout_approval
         and row.checkout_approval_status is None
@@ -321,8 +323,11 @@ async def _finalize_day_if_past(
         and _open_session(sessions) is None
     ):
         row.checkout_approval_status = RequestStatus.PENDING
+        opened_checkout = True
     _touch(row)
     session.add(row)
+    if opened_checkout:
+        await _notify_checkout_pending(session, staff_id=row.staff_id, day_id=row.id)
     return True
 
 
@@ -482,6 +487,26 @@ async def _create_leave_request(
         filed_by=filed_by,
     )
     session.add(row)
+    await session.flush()
+    try:
+        from notifications.service import leave_approver_user_ids, notify_many, user_ids_for_staff
+
+        actor_ids = await user_ids_for_staff(session, staff_id)
+        actor_id = actor_ids[0] if actor_ids else None
+        approvers = await leave_approver_user_ids(session, staff_id)
+        names = await _staff_name_map(session, {staff_id})
+        who = names.get(staff_id) or "Someone"
+        await notify_many(
+            session,
+            approvers,
+            "Leave request waiting",
+            f"{who} asked for leave ({body.start_date} → {body.end_date})",
+            link_type="leave",
+            link_id=row.id,
+            actor_id=actor_id,
+        )
+    except Exception:
+        pass
     await session.commit()
     await session.refresh(row)
     return row
@@ -1233,6 +1258,34 @@ async def apply_wfh(
         )
         session.add(row)
         rows.append(row)
+    await session.flush()
+    if not auto_approve and rows:
+        try:
+            from notifications.service import (
+                leave_approver_user_ids,
+                notify_many,
+                user_ids_for_staff,
+            )
+
+            actor_ids = await user_ids_for_staff(session, staff_id)
+            actor_id = actor_ids[0] if actor_ids else None
+            approvers = await leave_approver_user_ids(session, staff_id)
+            names = await _staff_name_map(session, {staff_id})
+            who = names.get(staff_id) or "Someone"
+            dates_label = ", ".join(d.isoformat() for d in unique_dates[:3])
+            if len(unique_dates) > 3:
+                dates_label += f" (+{len(unique_dates) - 3} more)"
+            await notify_many(
+                session,
+                approvers,
+                "WFH request waiting",
+                f"{who} asked for work from home ({dates_label})",
+                link_type="wfh",
+                link_id=rows[0].id,
+                actor_id=actor_id,
+            )
+        except Exception:
+            pass
     await session.commit()
     for row in rows:
         await session.refresh(row)
@@ -1482,6 +1535,64 @@ async def list_approvals(
     return out
 
 
+async def _notify_request_decision(
+    session: AsyncSession,
+    *,
+    staff_id: str,
+    kind: str,
+    approved: bool,
+    req_id: str,
+    comment: Optional[str],
+    actor_id: str,
+) -> None:
+    try:
+        from notifications.service import notify_many, user_ids_for_staff
+
+        recipients = await user_ids_for_staff(session, staff_id)
+        label = {"leave": "Leave", "wfh": "WFH", "checkout": "Checkout"}.get(kind, kind)
+        title = f"{label} approved" if approved else f"{label} denied"
+        body = comment.strip() if comment else (
+            "Your request was approved." if approved else "Your request was denied."
+        )
+        if comment and approved:
+            body = f"Approved. Note: {comment.strip()}"
+        elif comment and not approved:
+            body = f"Denied. Reason: {comment.strip()}"
+        await notify_many(
+            session,
+            recipients,
+            title,
+            body,
+            link_type=kind,
+            link_id=req_id,
+            actor_id=actor_id,
+        )
+    except Exception:
+        pass
+
+
+async def _notify_checkout_pending(
+    session: AsyncSession, *, staff_id: str, day_id: str, actor_id: Optional[str] = None
+) -> None:
+    try:
+        from notifications.service import leave_approver_user_ids, notify_many
+
+        approvers = await leave_approver_user_ids(session, staff_id)
+        names = await _staff_name_map(session, {staff_id})
+        who = names.get(staff_id) or "Someone"
+        await notify_many(
+            session,
+            approvers,
+            "Checkout waiting for approval",
+            f"{who} checked out and needs approval",
+            link_type="checkout",
+            link_id=day_id,
+            actor_id=actor_id,
+        )
+    except Exception:
+        pass
+
+
 @router.post("/approvals/{req_type}/{req_id}/approve", dependencies=[_attendance_user])
 async def approve_request(
     req_type: str,
@@ -1512,6 +1623,15 @@ async def approve_request(
         row.checkout_decision_comment = comment
         _touch(row)
         session.add(row)
+        await _notify_request_decision(
+            session,
+            staff_id=row.staff_id,
+            kind="checkout",
+            approved=True,
+            req_id=row.id,
+            comment=comment,
+            actor_id=current_user.id,
+        )
         await session.commit()
         await session.refresh(row)
         return CheckoutApprovalOut.model_validate(row)
@@ -1530,6 +1650,15 @@ async def approve_request(
         _touch(row)
         session.add(row)
         await _apply_leave_approval_to_balance(session, row, policy)
+        await _notify_request_decision(
+            session,
+            staff_id=row.staff_id,
+            kind="leave",
+            approved=True,
+            req_id=row.id,
+            comment=comment,
+            actor_id=current_user.id,
+        )
         await session.commit()
         await session.refresh(row)
         return _leave_out(row)
@@ -1546,6 +1675,15 @@ async def approve_request(
     row.decision_comment = comment
     _touch(row)
     session.add(row)
+    await _notify_request_decision(
+        session,
+        staff_id=row.staff_id,
+        kind="wfh",
+        approved=True,
+        req_id=row.id,
+        comment=comment,
+        actor_id=current_user.id,
+    )
     await session.commit()
     await session.refresh(row)
     return _wfh_out(row)
@@ -1581,6 +1719,15 @@ async def deny_request(
         row.checkout_decision_comment = comment
         _touch(row)
         session.add(row)
+        await _notify_request_decision(
+            session,
+            staff_id=row.staff_id,
+            kind="checkout",
+            approved=False,
+            req_id=row.id,
+            comment=comment,
+            actor_id=current_user.id,
+        )
         await session.commit()
         await session.refresh(row)
         return CheckoutApprovalOut.model_validate(row)
@@ -1598,6 +1745,15 @@ async def deny_request(
         row.decision_comment = comment
         _touch(row)
         session.add(row)
+        await _notify_request_decision(
+            session,
+            staff_id=row.staff_id,
+            kind="leave",
+            approved=False,
+            req_id=row.id,
+            comment=comment,
+            actor_id=current_user.id,
+        )
         await session.commit()
         await session.refresh(row)
         return _leave_out(row)
@@ -1614,6 +1770,15 @@ async def deny_request(
     row.decision_comment = comment
     _touch(row)
     session.add(row)
+    await _notify_request_decision(
+        session,
+        staff_id=row.staff_id,
+        kind="wfh",
+        approved=False,
+        req_id=row.id,
+        comment=comment,
+        actor_id=current_user.id,
+    )
     await session.commit()
     await session.refresh(row)
     return _wfh_out(row)

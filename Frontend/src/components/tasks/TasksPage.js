@@ -25,6 +25,7 @@ import TaskBoard from "./TaskBoard";
 import TaskFormModal from "./TaskFormModal";
 import TaskDetail from "./TaskDetail";
 import TaskGroupedList from "./TaskGroupedList";
+import { refreshNotifications } from "@/lib/notificationAlerts";
 import {
   API,
   SIMPLE_PRIORITIES,
@@ -353,6 +354,7 @@ export default function TasksPage() {
       });
       setQuickTitle("");
       toast.success("Task added");
+      refreshNotifications();
       const row = asListTask(res.data, {
         assignee_name: user.full_name || user.username || "Me",
         created_by_name: user.full_name || user.username || "Me",

@@ -49,6 +49,7 @@ import {
   uploadFileUrl,
   SIMPLE_PRIORITIES,
 } from "./taskUtils";
+import { refreshNotifications } from "@/lib/notificationAlerts";
 
 function isImageMime(mime, name) {
   if (mime && mime.startsWith("image/")) return true;
@@ -202,6 +203,7 @@ export default function TaskDetail({
       if (result.data) setTask(result.data);
       if (result.kind === "sent") toast.success("Sent for checking");
       else toast.success("Marked done");
+      if (result.kind === "sent" || result.kind === "done") refreshNotifications();
       onChanged?.();
     } finally {
       setSaving(false);
@@ -213,6 +215,7 @@ export default function TaskDetail({
     try {
       await axios.post(`${API}/tasks/${task.id}/send-for-review`);
       toast.success("Sent for checking");
+      refreshNotifications();
       await load();
       onChanged?.();
     } catch (e) {
@@ -239,6 +242,7 @@ export default function TaskDetail({
       });
       setTask(res.data);
       toast.success(decision === "APPROVE" ? "Approved" : "Sent back");
+      refreshNotifications();
       onChanged?.();
     } catch (e) {
       toast.error(formatAxiosError(e, "Review failed"));
@@ -375,6 +379,7 @@ export default function TaskDetail({
       });
       setComment("");
       setCommentFile(null);
+      refreshNotifications();
       await load();
     } catch (e) {
       toast.error(formatAxiosError(e, "Comment failed"));

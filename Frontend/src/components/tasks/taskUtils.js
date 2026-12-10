@@ -1,6 +1,7 @@
 /** Shared task UI helpers (IST display, filters, permissions). */
 
 import axios from "axios";
+import { refreshNotifications } from "@/lib/notificationAlerts";
 
 export const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 export const API = `${BACKEND_URL}/api`;
@@ -394,6 +395,7 @@ export async function completeOrSendForChecking(
       const res = await axios.post(`${API}/tasks/${task.id}/send-for-review`);
       // fetch detail-shaped row if needed
       const detail = await axios.get(`${API}/tasks/${task.id}`);
+      refreshNotifications();
       return { kind: "sent", data: detail.data, send: res.data };
     }
     if (!completionStatusId) {

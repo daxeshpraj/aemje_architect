@@ -44,6 +44,9 @@ from attendance.router import router as attendance_router  # noqa: E402
 from attendance import models as attendance_models  # noqa: E402,F401
 from tasks.router import router as tasks_router  # noqa: E402
 from tasks import models as tasks_models  # noqa: E402,F401
+from notifications.router import router as notifications_router  # noqa: E402
+from notifications import models as notifications_models  # noqa: E402,F401
+from notifications.scheduler import start_scheduler, stop_scheduler  # noqa: E402
 
 def naive_dt(**kwargs):
     """SQLModel 0.0.22+ treats datetime as timezone-aware. This DB stores naive timestamps."""
@@ -316,8 +319,10 @@ async def lifespan(app: FastAPI):
                 session.add(PermissionMapping(role='USER', module_id=m, is_enabled=True))
 
         await session.commit()
+
+    start_scheduler(async_session)
     yield
-    # Cleanup logic if needed
+    stop_scheduler()
 
 app = FastAPI(lifespan=lifespan)
 API_PREFIX = os.environ.get("API_PREFIX", "/api")
@@ -3914,6 +3919,7 @@ async def restart_server():
 
 api_router.include_router(attendance_router)
 api_router.include_router(tasks_router)
+api_router.include_router(notifications_router)
 
 app.include_router(api_router, prefix="/api")
 app.include_router(api_router, prefix="")

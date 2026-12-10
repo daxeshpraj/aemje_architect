@@ -120,6 +120,20 @@ async def _apply_send_for_checking(
         type=TaskActivityType.REVIEW_SENT,
         to_value=TaskReviewStatus.SENT.value,
     )
+    try:
+        from notifications.service import notify
+
+        await notify(
+            session,
+            task.reviewer_id,
+            "Waiting for your check",
+            f"{task.code}: {task.title}",
+            link_type="task",
+            link_id=task.code or task.id,
+            actor_id=actor_id,
+        )
+    except Exception:
+        pass
 
 
 def _touch(row) -> None:
@@ -1155,6 +1169,21 @@ async def create_task(
     if task.completed_at:
         await _spawn_recurrence(session, task, actor_id=current_user.id)
 
+    try:
+        from notifications.service import notify
+
+        await notify(
+            session,
+            assignee_id,
+            "Assigned to you",
+            f"{task.code}: {task.title}",
+            link_type="task",
+            link_id=task.code or task.id,
+            actor_id=current_user.id,
+        )
+    except Exception:
+        pass
+
     await session.commit()
     return await _task_detail(session, task.id)
 
@@ -1308,6 +1337,20 @@ async def update_task(
                 from_value=_as_str(old_val),
                 to_value=_as_str(new_val),
             )
+            try:
+                from notifications.service import notify
+
+                await notify(
+                    session,
+                    new_val,
+                    "Assigned to you",
+                    f"{task.code}: {task.title}",
+                    link_type="task",
+                    link_id=task.code or task.id,
+                    actor_id=current_user.id,
+                )
+            except Exception:
+                pass
         elif field == "status_id":
             await _add_activity(
                 session,
@@ -1357,6 +1400,20 @@ async def update_task(
             to_value=TaskReviewStatus.APPROVED.value,
             comment_text="approved by admin",
         )
+        try:
+            from notifications.service import notify
+
+            await notify(
+                session,
+                task.assignee_id,
+                "Checked and approved",
+                f"{task.code}: {task.title}",
+                link_type="task",
+                link_id=task.code or task.id,
+                actor_id=current_user.id,
+            )
+        except Exception:
+            pass
 
     if "status_id" in data:
         new_status = statuses.get(task.status_id)
@@ -1706,6 +1763,22 @@ async def add_comment(
     )
     _touch(task)
     session.add(task)
+    try:
+        from notifications.service import notify
+
+        # Notify assignee (and creator if different) — never the commenter
+        for uid in {task.assignee_id, task.created_by}:
+            await notify(
+                session,
+                uid,
+                "New comment on your task",
+                f"{task.code}: {text[:120]}",
+                link_type="task",
+                link_id=task.code or task.id,
+                actor_id=current_user.id,
+            )
+    except Exception:
+        pass
     await session.commit()
     await session.refresh(row)
     names = await _user_name_map(session, {current_user.id})
@@ -1798,6 +1871,20 @@ async def review_task(
             to_value=completion.id,
         )
         await _spawn_recurrence(session, task, actor_id=current_user.id)
+        try:
+            from notifications.service import notify
+
+            await notify(
+                session,
+                task.assignee_id,
+                "Checked and approved",
+                f"{task.code}: {task.title}",
+                link_type="task",
+                link_id=task.code or task.id,
+                actor_id=current_user.id,
+            )
+        except Exception:
+            pass
     elif decision in ("RETURN", "RETURNED"):
         reason = (body.comment or "").strip()
         if not reason:
@@ -1827,6 +1914,20 @@ async def review_task(
             from_value=old_status.id if old_status else None,
             to_value=in_prog.id,
         )
+        try:
+            from notifications.service import notify
+
+            await notify(
+                session,
+                task.assignee_id,
+                "Sent back to you",
+                f"{task.code}: {reason}",
+                link_type="task",
+                link_id=task.code or task.id,
+                actor_id=current_user.id,
+            )
+        except Exception:
+            pass
     else:
         raise HTTPException(
             status_code=400, detail="decision must be APPROVE or RETURN"

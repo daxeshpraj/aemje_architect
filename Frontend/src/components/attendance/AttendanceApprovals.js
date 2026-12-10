@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import axios from "axios";
 import { toast } from "sonner";
+import { refreshNotifications } from "@/lib/notificationAlerts";
 import {
   Check,
   Home,
@@ -317,6 +318,7 @@ export default function AttendanceApprovals({ teamOnly = false }) {
         comment: comment || null,
       });
       toast.success(action === "approve" ? "Approved" : "Denied");
+      refreshNotifications();
       await refreshAll();
     } catch (err) {
       toast.error(formatDetail(err.response?.data?.detail) || "Action failed");
@@ -345,7 +347,10 @@ export default function AttendanceApprovals({ teamOnly = false }) {
       }
     }
     setBusy(false);
-    if (ok) toast.success(`${ok} ${action === "approve" ? "approved" : "denied"}`);
+    if (ok) {
+      toast.success(`${ok} ${action === "approve" ? "approved" : "denied"}`);
+      refreshNotifications();
+    }
     if (fail) toast.error(`${fail} failed`);
     await refreshAll();
   };
@@ -386,6 +391,7 @@ export default function AttendanceApprovals({ teamOnly = false }) {
         reason: leaveForm.reason || null,
       });
       toast.success("Leave applied for employee");
+      refreshNotifications();
       setLeaveOpen(false);
       await refreshAll();
     } catch (err) {
