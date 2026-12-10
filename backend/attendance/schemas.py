@@ -31,6 +31,18 @@ class AttendancePolicyOut(BaseModel):
     updated_at: datetime
 
 
+class EmployeePolicyOut(BaseModel):
+    """Subset of policy fields safe for attendance (non-admin) users."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    require_selfie: bool
+    day_hours: Dict[str, float]
+    saturday_off_weeks: List[int]
+    grace_min: int
+    direct_wfh: bool
+
+
 class AttendancePolicyUpdate(BaseModel):
     geofence_m: Optional[int] = Field(default=None, ge=0)
     require_selfie: Optional[bool] = None
@@ -118,6 +130,15 @@ class OfficeLocationOut(BaseModel):
     geofence_m: Optional[int] = None
     created_at: datetime
     updated_at: datetime
+
+
+class OfficeLocationPublicOut(BaseModel):
+    """Office picker fields for attendance (non-admin) users."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    name: str
 
 
 class HolidayCreate(BaseModel):

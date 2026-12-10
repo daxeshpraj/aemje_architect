@@ -40,6 +40,7 @@ from attendance.schemas import (
     CheckInRequest,
     CheckOutRequest,
     CheckoutApprovalOut,
+    EmployeePolicyOut,
     HolidayCreate,
     HolidayOut,
     HolidayUpdate,
@@ -52,12 +53,19 @@ from attendance.schemas import (
     LeaveTypeUpdate,
     OfficeLocationCreate,
     OfficeLocationOut,
+    OfficeLocationPublicOut,
     OfficeLocationUpdate,
     TodaySummaryOut,
     WfhRequestCreate,
     WfhRequestOut,
 )
-from core.deps import get_current_user, get_session, require_any_module, require_module
+from core.deps import (
+    get_current_user,
+    get_session,
+    require_any_module,
+    require_module,
+    user_has_module,
+)
 from core.timeutil import today_ist
 
 router = APIRouter(prefix="/attendance", tags=["attendance"])
@@ -297,13 +305,18 @@ async def attendance_health(current_user=Depends(get_current_user)):
 
 # --- Policy (singleton) -------------------------------------------------------
 
-@router.get("/policy", response_model=AttendancePolicyOut, dependencies=[_admin])
-async def get_policy(session: AsyncSession = Depends(get_session)):
+@router.get("/policy", dependencies=[_attendance_user])
+async def get_policy(
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+):
     result = await session.execute(select(AttendancePolicy).limit(1))
     policy = result.scalar_one_or_none()
     if policy is None:
         raise HTTPException(status_code=404, detail="Attendance policy not configured")
-    return policy
+    if await user_has_module(session, current_user, "attendance-admin"):
+        return AttendancePolicyOut.model_validate(policy)
+    return EmployeePolicyOut.model_validate(policy)
 
 
 @router.put("/policy", response_model=AttendancePolicyOut, dependencies=[_admin])
@@ -333,10 +346,22 @@ async def update_policy(
 
 # --- Office locations ---------------------------------------------------------
 
-@router.get("/locations", response_model=List[OfficeLocationOut], dependencies=[_admin])
-async def list_locations(session: AsyncSession = Depends(get_session)):
-    result = await session.execute(select(OfficeLocation).order_by(OfficeLocation.name))
-    return [_location_out(row) for row in result.scalars().all()]
+@router.get("/locations", dependencies=[_attendance_user])
+async def list_locations(
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+    active_only: bool = Query(default=False),
+):
+    is_admin = await user_has_module(session, current_user, "attendance-admin")
+    stmt = select(OfficeLocation).order_by(OfficeLocation.name)
+    # Employees only see active offices as id/name for the check-in picker.
+    if not is_admin or active_only:
+        stmt = stmt.where(OfficeLocation.is_active.is_(True))
+    result = await session.execute(stmt)
+    rows = result.scalars().all()
+    if is_admin:
+        return [_location_out(row) for row in rows]
+    return [OfficeLocationPublicOut.model_validate(row) for row in rows]
 
 
 @router.post("/locations", response_model=OfficeLocationOut, dependencies=[_admin])
@@ -483,9 +508,18 @@ async def delete_holiday(holiday_id: str, session: AsyncSession = Depends(get_se
 
 # --- Leave types --------------------------------------------------------------
 
-@router.get("/leave-types", response_model=List[LeaveTypeOut], dependencies=[_admin])
-async def list_leave_types(session: AsyncSession = Depends(get_session)):
-    result = await session.execute(select(LeaveType).order_by(LeaveType.name))
+@router.get("/leave-types", response_model=List[LeaveTypeOut], dependencies=[_attendance_user])
+async def list_leave_types(
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+    active_only: bool = Query(default=False),
+):
+    is_admin = await user_has_module(session, current_user, "attendance-admin")
+    stmt = select(LeaveType).order_by(LeaveType.name)
+    # Employees may only list active leave types.
+    if not is_admin or active_only:
+        stmt = stmt.where(LeaveType.is_active.is_(True))
+    result = await session.execute(stmt)
     return result.scalars().all()
 
 
@@ -738,6 +772,21 @@ async def check_out(
 
 # --- Employee leave / WFH / balance -------------------------------------------
 
+@router.get("/leaves/preview", dependencies=[_employee])
+async def preview_leave_days(
+    start: DateOnly = Query(...),
+    end: DateOnly = Query(...),
+    half_day: bool = Query(default=False),
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+):
+    """Return calculated leave days for a range (no DB write)."""
+    _ = current_user
+    policy = await _get_policy(session)
+    days = await _compute_leave_days(session, policy, start, end, half_day)
+    return {"days": float(days), "start_date": start, "end_date": end, "half_day": half_day}
+
+
 @router.post("/leaves", response_model=LeaveRequestOut, dependencies=[_employee])
 async def apply_leave(
     body: LeaveRequestCreate,
@@ -783,6 +832,37 @@ async def cancel_leave(
     await session.delete(row)
     await session.commit()
     return {"message": "Leave cancelled", "id": leave_id}
+
+
+@router.get("/wfh/my", response_model=List[WfhRequestOut], dependencies=[_employee])
+async def my_wfh(
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+):
+    staff_id = _require_linked_staff(current_user)
+    result = await session.execute(
+        select(WfhRequest)
+        .where(WfhRequest.staff_id == staff_id)
+        .order_by(WfhRequest.work_date.desc(), WfhRequest.created_at.desc())
+    )
+    return [_wfh_out(r) for r in result.scalars().all()]
+
+
+@router.delete("/wfh/{wfh_id}", dependencies=[_employee])
+async def cancel_wfh(
+    wfh_id: str,
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+):
+    staff_id = _require_linked_staff(current_user)
+    row = await session.get(WfhRequest, wfh_id)
+    if row is None or row.staff_id != staff_id:
+        raise HTTPException(status_code=404, detail="WFH request not found")
+    if row.status != RequestStatus.PENDING:
+        raise HTTPException(status_code=400, detail="Only PENDING WFH can be cancelled")
+    await session.delete(row)
+    await session.commit()
+    return {"message": "WFH cancelled", "id": wfh_id}
 
 
 @router.post("/wfh", response_model=List[WfhRequestOut], dependencies=[_employee])

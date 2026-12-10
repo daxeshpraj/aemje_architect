@@ -545,7 +545,13 @@ function App() {
     };
     return (
       <>
-        <PageWrapper id="dashboard" currentPage={currentPage} allowed={isAllowedPage('dashboard')}><Dashboard refreshTrigger={refreshTrigger} onNavigate={handleNavigate} /></PageWrapper>
+        <PageWrapper id="dashboard" currentPage={currentPage} allowed={isAllowedPage('dashboard')}>
+          <Dashboard
+            refreshTrigger={refreshTrigger}
+            onNavigate={handleNavigate}
+            showAttendanceWidget={isAllowedPage("my-attendance")}
+          />
+        </PageWrapper>
         <PageWrapper id="global-search" currentPage={currentPage} allowed={isAllowedPage('global-search')}>
           <GlobalSearch onOpenSearchResult={handleOpenSearchResult} autoFocusToken={searchFocusToken} />
         </PageWrapper>

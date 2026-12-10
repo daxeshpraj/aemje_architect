@@ -57,6 +57,7 @@ def main() -> int:
     created_location_id: str | None = None
     created_holiday_id: str | None = None
     created_leave_type_id: str | None = None
+    inactive_leave_type_id: str | None = None
     policy_before: dict | None = None
 
     def record(check: str, expected: str, got: str, ok: bool) -> None:
@@ -249,37 +250,99 @@ def main() -> int:
             )
             record("admin PUT /attendance/leave-types/{id}", "200", str(r.status_code), r.status_code == 200)
 
-        # --- STAFF 403 on all settings endpoints ---
-        staff_checks = [
-            ("GET", "/api/attendance/policy", None),
+        # --- STAFF: readable GETs return limited fields; writes / admin detail still 403 ---
+        EMPLOYEE_POLICY_KEYS = {
+            "require_selfie",
+            "day_hours",
+            "saturday_off_weeks",
+            "grace_min",
+            "direct_wfh",
+        }
+
+        r = requests.get(f"{BASE}/api/attendance/policy", headers=staff_h, timeout=30)
+        record("staff GET /attendance/policy", "200", str(r.status_code), r.status_code == 200)
+        if r.status_code == 200:
+            keys = set(r.json().keys())
+            record(
+                "staff policy fields limited",
+                str(sorted(EMPLOYEE_POLICY_KEYS)),
+                str(sorted(keys)),
+                keys == EMPLOYEE_POLICY_KEYS,
+            )
+
+        r = requests.get(f"{BASE}/api/attendance/locations", headers=staff_h, timeout=30)
+        record("staff GET /attendance/locations", "200", str(r.status_code), r.status_code == 200)
+        if r.status_code == 200:
+            locs = r.json()
+            ok_shape = all(set(x.keys()) == {"id", "name"} for x in locs)
+            record(
+                "staff locations id+name only",
+                "id,name",
+                "ok" if ok_shape else f"keys={[sorted(x.keys()) for x in locs[:3]]}",
+                ok_shape,
+            )
+
+        r_in = requests.post(
+            f"{BASE}/api/attendance/leave-types",
+            headers=admin_h,
+            json={
+                "name": "__test_leave_type_inactive__",
+                "is_paid": False,
+                "counts_against_quota": False,
+                "is_active": False,
+            },
+            timeout=30,
+        )
+        if r_in.status_code == 200:
+            inactive_leave_type_id = r_in.json()["id"]
+
+        r = requests.get(f"{BASE}/api/attendance/leave-types", headers=staff_h, timeout=30)
+        record("staff GET /attendance/leave-types", "200", str(r.status_code), r.status_code == 200)
+        if r.status_code == 200:
+            types = r.json()
+            all_active = all(x.get("is_active") is True for x in types)
+            record(
+                "staff leave-types active only",
+                "all active",
+                "all active" if all_active else "inactive present",
+                all_active,
+            )
+            if inactive_leave_type_id:
+                ids = [x["id"] for x in types]
+                record(
+                    "staff leave-types hides inactive",
+                    "absent",
+                    "absent" if inactive_leave_type_id not in ids else "present",
+                    inactive_leave_type_id not in ids,
+                )
+
+        staff_forbidden = [
             ("PUT", "/api/attendance/policy", {"grace_min": 30}),
-            ("GET", "/api/attendance/locations", None),
             ("POST", "/api/attendance/locations", {"name": "x", "latitude": 0, "longitude": 0}),
             ("GET", "/api/attendance/holidays", None),
             ("POST", "/api/attendance/holidays", {"date": "2099-01-01", "name": "x"}),
-            ("GET", "/api/attendance/leave-types", None),
             ("POST", "/api/attendance/leave-types", {"name": "__staff_should_fail__"}),
         ]
         if created_location_id:
-            staff_checks.append(("GET", f"/api/attendance/locations/{created_location_id}", None))
-            staff_checks.append(
+            staff_forbidden.append(("GET", f"/api/attendance/locations/{created_location_id}", None))
+            staff_forbidden.append(
                 ("PUT", f"/api/attendance/locations/{created_location_id}", {"name": "nope"})
             )
-            staff_checks.append(("DELETE", f"/api/attendance/locations/{created_location_id}", None))
+            staff_forbidden.append(("DELETE", f"/api/attendance/locations/{created_location_id}", None))
         if created_holiday_id:
-            staff_checks.append(("GET", f"/api/attendance/holidays/{created_holiday_id}", None))
-            staff_checks.append(
+            staff_forbidden.append(("GET", f"/api/attendance/holidays/{created_holiday_id}", None))
+            staff_forbidden.append(
                 ("PUT", f"/api/attendance/holidays/{created_holiday_id}", {"name": "nope"})
             )
-            staff_checks.append(("DELETE", f"/api/attendance/holidays/{created_holiday_id}", None))
+            staff_forbidden.append(("DELETE", f"/api/attendance/holidays/{created_holiday_id}", None))
         if created_leave_type_id:
-            staff_checks.append(("GET", f"/api/attendance/leave-types/{created_leave_type_id}", None))
-            staff_checks.append(
+            staff_forbidden.append(("GET", f"/api/attendance/leave-types/{created_leave_type_id}", None))
+            staff_forbidden.append(
                 ("PUT", f"/api/attendance/leave-types/{created_leave_type_id}", {"name": "nope"})
             )
-            staff_checks.append(("DELETE", f"/api/attendance/leave-types/{created_leave_type_id}", None))
+            staff_forbidden.append(("DELETE", f"/api/attendance/leave-types/{created_leave_type_id}", None))
 
-        for method, path, body in staff_checks:
+        for method, path, body in staff_forbidden:
             if method == "GET":
                 resp = requests.get(f"{BASE}{path}", headers=staff_h, timeout=30)
             elif method == "POST":
@@ -310,6 +373,12 @@ def main() -> int:
                 headers=admin_h,
                 timeout=30,
             )
+        if inactive_leave_type_id:
+            requests.delete(
+                f"{BASE}/api/attendance/leave-types/{inactive_leave_type_id}",
+                headers=admin_h,
+                timeout=30,
+            )
         if policy_before is not None:
             restore = {
                 "geofence_m": policy_before["geofence_m"],
@@ -325,6 +394,10 @@ def main() -> int:
                 "auto_leave": policy_before["auto_leave"],
                 "direct_wfh": policy_before["direct_wfh"],
             }
+            if "day_hours" in policy_before:
+                restore["day_hours"] = policy_before["day_hours"]
+            if "saturday_off_weeks" in policy_before:
+                restore["saturday_off_weeks"] = policy_before["saturday_off_weeks"]
             requests.put(
                 f"{BASE}/api/attendance/policy",
                 headers=admin_h,

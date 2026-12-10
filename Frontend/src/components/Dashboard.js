@@ -1,11 +1,12 @@
 import { useState, useEffect } from "react";
 import axios from "axios";
 import { DollarSign, TrendingUp, Briefcase, Users, Calendar, Filter, X, RefreshCcw, MessageSquare, ShieldCheck } from "lucide-react";
+import AttendanceWidget from "@/components/attendance/AttendanceWidget";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
 
-const Dashboard = ({ refreshTrigger, onNavigate }) => {
+const Dashboard = ({ refreshTrigger, onNavigate, showAttendanceWidget = false }) => {
   const [analytics, setAnalytics] = useState(null);
   const [loading, setLoading] = useState(true);
   const [year, setYear] = useState(new Date().getFullYear());
@@ -53,21 +54,21 @@ const Dashboard = ({ refreshTrigger, onNavigate }) => {
   const formatCurrency = (amount) =>
     new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 }).format(amount);
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <div className="text-center">
-          <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-slate-900 mx-auto"></div>
-          <p className="mt-4 text-gray-600 dark:text-gray-400">Loading dashboard...</p>
-        </div>
-      </div>
-    );
-  }
-
-  if (!analytics) return <div>No data</div>;
-
   return (
     <div className="space-y-6" data-testid="dashboard">
+      {showAttendanceWidget ? <AttendanceWidget /> : null}
+
+      {loading ? (
+        <div className="flex items-center justify-center h-64">
+          <div className="text-center">
+            <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-slate-900 mx-auto"></div>
+            <p className="mt-4 text-gray-600 dark:text-gray-400">Loading dashboard...</p>
+          </div>
+        </div>
+      ) : !analytics ? (
+        <div>No data</div>
+      ) : (
+      <>
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-gray-900 dark:text-white">Business Overview</h1>
@@ -325,6 +326,8 @@ const Dashboard = ({ refreshTrigger, onNavigate }) => {
           <p>• Record <strong>Personal Loans</strong> and help money given to others</p>
         </div>
       </div>
+      </>
+      )}
     </div>
   );
 };
