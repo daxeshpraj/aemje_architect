@@ -64,6 +64,39 @@ function formatTime(iso) {
   }
 }
 
+function parseUtc(iso) {
+  if (!iso) return null;
+  try {
+    return new Date(iso.endsWith("Z") || iso.includes("+") ? iso : `${iso}Z`);
+  } catch {
+    return null;
+  }
+}
+
+/** Closed sessions + (now − open check-in) when still checked in. */
+function liveWorkedMinutes(sessions, now = new Date()) {
+  if (!sessions?.length) return null;
+  let total = 0;
+  let hasAny = false;
+  for (const s of sessions) {
+    const cin = parseUtc(s.check_in_at);
+    if (!cin) continue;
+    hasAny = true;
+    const cout = parseUtc(s.check_out_at);
+    if (cout && cout >= cin) {
+      total += (cout - cin) / 60000;
+    } else if (!s.check_out_at) {
+      total += Math.max(0, (now - cin) / 60000);
+    }
+  }
+  return hasAny ? total : null;
+}
+
+function formatWorkedHoursLabel(minutes) {
+  if (minutes == null || Number.isNaN(minutes)) return null;
+  return `${(Math.max(0, minutes) / 60).toFixed(2)} h worked`;
+}
+
 function getPosition() {
   return new Promise((resolve, reject) => {
     if (!navigator.geolocation) {
@@ -92,6 +125,7 @@ export default function AttendanceWidget() {
   const videoRef = useRef(null);
   const streamRef = useRef(null);
   const [cameraReady, setCameraReady] = useState(false);
+  const [nowTick, setNowTick] = useState(() => Date.now());
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -258,8 +292,26 @@ export default function AttendanceWidget() {
   };
 
   const locationName = (id) => locations.find((l) => l.id === id)?.name || id || "—";
-  const checkedIn = !!(today && today.check_in_at);
-  const checkedOut = !!(today && today.check_out_at);
+  const openSession = today?.has_open_session;
+  const sessions = today?.sessions || [];
+  const currentSession = openSession
+    ? [...sessions].reverse().find((s) => !s.check_out_at)
+    : null;
+  const lastClosed = !openSession
+    ? [...sessions].reverse().find((s) => s.check_out_at)
+    : null;
+  const sessionCount = today?.session_count ?? sessions.length;
+
+  useEffect(() => {
+    if (!openSession) return undefined;
+    const id = setInterval(() => setNowTick(Date.now()), 30000);
+    return () => clearInterval(id);
+  }, [openSession]);
+
+  const workedLabel = formatWorkedHoursLabel(
+    liveWorkedMinutes(sessions, new Date(nowTick)) ??
+      (today?.worked_minutes != null ? Number(today.worked_minutes) : null)
+  );
 
   if (loading) {
     return (
@@ -279,37 +331,40 @@ export default function AttendanceWidget() {
               <Clock className="w-4 h-4 text-slate-700 dark:text-slate-300" />
               Today&apos;s attendance
             </div>
-            {!checkedIn ? (
+            {!today || (!today.first_check_in_at && !today.check_in_at) ? (
               <p className="text-sm text-amber-600 dark:text-amber-400">Not checked in</p>
             ) : (
               <div className="text-sm text-gray-600 dark:text-gray-300 space-y-0.5">
-                <p className="flex items-center gap-1.5">
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
-                  In {formatTime(today.check_in_at)}
-                  {today.office_location_id ? (
-                    <span className="inline-flex items-center gap-1 text-gray-500">
-                      <MapPin className="w-3 h-3" />
-                      {locationName(today.office_location_id)}
-                    </span>
-                  ) : null}
-                </p>
-                {checkedOut ? (
-                  <p>
-                    Out {formatTime(today.check_out_at)}
-                    {today.worked_hours != null
-                      ? ` · ${Number(today.worked_hours).toFixed(2)} h`
-                      : ""}
-                    {today.punctuality ? ` · ${today.punctuality}` : ""}
+                {openSession ? (
+                  <p className="flex items-center gap-1.5 flex-wrap">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+                    Checked in since {formatTime(currentSession?.check_in_at || today.check_in_at)}
+                    {today.office_location_id ? (
+                      <span className="inline-flex items-center gap-1 text-gray-500">
+                        <MapPin className="w-3 h-3" />
+                        {locationName(today.office_location_id)}
+                      </span>
+                    ) : null}
                   </p>
                 ) : (
-                  <p className="text-gray-500">Still at work</p>
+                  <p className="flex items-center gap-1.5 flex-wrap">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-slate-400" />
+                    Checked out at {formatTime(lastClosed?.check_out_at || today.last_check_out_at || today.check_out_at)}
+                    <span className="text-emerald-600 dark:text-emerald-400">— Check in again</span>
+                  </p>
                 )}
+                <p className="text-xs text-gray-500">
+                  {[workedLabel, sessionCount ? `${sessionCount} session${sessionCount === 1 ? "" : "s"}` : null]
+                    .filter(Boolean)
+                    .join(" · ")}
+                  {today.punctuality === "IN_PROGRESS" ? " · In progress" : ""}
+                </p>
               </div>
             )}
           </div>
 
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-            {!checkedIn && locations.length > 1 ? (
+            {!openSession && locations.length > 1 ? (
               <div className="min-w-[180px]">
                 <Select value={locationId} onValueChange={setLocationId}>
                   <SelectTrigger className="h-9">
@@ -325,16 +380,16 @@ export default function AttendanceWidget() {
                 </Select>
               </div>
             ) : null}
-            {!checkedIn ? (
+            {!openSession ? (
               <Button
                 onClick={() => handlePunch("in")}
                 disabled={busy || !locationId}
                 className="bg-emerald-600 hover:bg-emerald-700 text-white"
               >
                 {busy ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <LogIn className="w-4 h-4 mr-2" />}
-                Check In
+                {today?.session_count ? "Check In Again" : "Check In"}
               </Button>
-            ) : !checkedOut ? (
+            ) : (
               <Button
                 onClick={() => handlePunch("out")}
                 disabled={busy}
@@ -343,10 +398,6 @@ export default function AttendanceWidget() {
                 {busy ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <LogOut className="w-4 h-4 mr-2" />}
                 Check Out
               </Button>
-            ) : (
-              <span className="text-xs text-emerald-600 dark:text-emerald-400 font-medium px-2">
-                Day complete
-              </span>
             )}
           </div>
         </div>

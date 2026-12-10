@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import Any, Dict, Iterable, Mapping, Optional, Set
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set
 
 from attendance.geo import effective_geofence_m, haversine_m
 from attendance.models import PunctualityStatus
@@ -21,6 +21,9 @@ __all__ = [
     "count_leave_days_by_year",
     "apply_leave_days_to_balance",
     "compute_leave_left",
+    "sum_closed_session_minutes",
+    "sum_away_minutes",
+    "live_worked_minutes",
 ]
 
 _DOW = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
@@ -54,6 +57,52 @@ def compute_punctuality(
     if worked_minutes > expected + grace:
         return PunctualityStatus.OVERTIME
     return PunctualityStatus.ON_TIME
+
+
+def _session_bounds(sess: Any) -> tuple[Optional[datetime], Optional[datetime]]:
+    return getattr(sess, "check_in_at", None), getattr(sess, "check_out_at", None)
+
+
+def sum_closed_session_minutes(sessions: Sequence[Any]) -> float:
+    """Sum (check_out − check_in) for sessions that are closed."""
+    total = 0.0
+    for sess in sessions:
+        cin, cout = _session_bounds(sess)
+        if cin is not None and cout is not None and cout >= cin:
+            total += (cout - cin).total_seconds() / 60.0
+    return round(total, 2)
+
+
+def sum_away_minutes(sessions: Sequence[Any]) -> float:
+    """Gaps between consecutive sessions: next.check_in − prev.check_out."""
+    ordered = sorted(
+        [s for s in sessions if getattr(s, "check_in_at", None) is not None],
+        key=lambda s: s.check_in_at,
+    )
+    total = 0.0
+    for prev, nxt in zip(ordered, ordered[1:]):
+        prev_out = getattr(prev, "check_out_at", None)
+        nxt_in = getattr(nxt, "check_in_at", None)
+        if prev_out is None or nxt_in is None:
+            continue
+        gap = (nxt_in - prev_out).total_seconds() / 60.0
+        if gap > 0:
+            total += gap
+    return round(total, 2)
+
+
+def live_worked_minutes(
+    sessions: Sequence[Any], *, now: Optional[datetime] = None
+) -> float:
+    """Closed sessions + open session progress to now (if any)."""
+    total = sum_closed_session_minutes(sessions)
+    if now is None:
+        return total
+    for sess in sessions:
+        cin, cout = _session_bounds(sess)
+        if cin is not None and cout is None and now >= cin:
+            total += (now - cin).total_seconds() / 60.0
+    return round(total, 2)
 
 
 def weekday_code(day: date) -> str:

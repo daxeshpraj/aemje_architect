@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date as DateOnly
+from datetime import datetime
 from decimal import Decimal
 from typing import List, Optional, Set
 
@@ -12,6 +13,7 @@ from attendance.models import (
     AttendanceDay,
     AttendanceDayStatus,
     AttendancePolicy,
+    AttendanceSession,
     Holiday,
     LeaveBalance,
     LeaveRequest,
@@ -31,12 +33,16 @@ from attendance.service import (
     effective_geofence_m,
     hours_for_date,
     haversine_m,
+    live_worked_minutes,
+    sum_away_minutes,
+    sum_closed_session_minutes,
 )
 from attendance.schemas import (
     ApprovalDecision,
     AttendanceDayOut,
     AttendancePolicyOut,
     AttendancePolicyUpdate,
+    AttendanceSessionOut,
     CheckInRequest,
     CheckOutRequest,
     CheckoutApprovalOut,
@@ -51,6 +57,9 @@ from attendance.schemas import (
     LeaveTypeCreate,
     LeaveTypeOut,
     LeaveTypeUpdate,
+    LiveStaffRowOut,
+    LiveTotalsOut,
+    LiveTrackerOut,
     OfficeLocationCreate,
     OfficeLocationOut,
     OfficeLocationPublicOut,
@@ -66,7 +75,7 @@ from core.deps import (
     require_module,
     user_has_module,
 )
-from core.timeutil import today_ist
+from core.timeutil import today_ist, to_ist
 
 router = APIRouter(prefix="/attendance", tags=["attendance"])
 
@@ -220,13 +229,165 @@ async def _user_display_names(session: AsyncSession, user_ids: Set[str]) -> dict
     return out
 
 
-def _day_out(row: AttendanceDay) -> AttendanceDayOut:
+async def _load_sessions(
+    session: AsyncSession, day_id: str
+) -> List[AttendanceSession]:
+    result = await session.execute(
+        select(AttendanceSession)
+        .where(AttendanceSession.attendance_day_id == day_id)
+        .order_by(AttendanceSession.check_in_at.asc())
+    )
+    return list(result.scalars().all())
+
+
+def _open_session(sessions: List[AttendanceSession]) -> Optional[AttendanceSession]:
+    for s in sessions:
+        if s.check_out_at is None:
+            return s
+    return None
+
+
+def _apply_day_summary_from_sessions(
+    row: AttendanceDay, sessions: List[AttendanceSession]
+) -> None:
+    """Update summary fields from session list (closed-session worked/away)."""
+    if not sessions:
+        row.first_check_in_at = None
+        row.last_check_out_at = None
+        row.worked_minutes = None
+        row.away_minutes = None
+        return
+    row.first_check_in_at = min(s.check_in_at for s in sessions)
+    closed_outs = [s.check_out_at for s in sessions if s.check_out_at is not None]
+    row.last_check_out_at = max(closed_outs) if closed_outs else None
+    row.worked_minutes = sum_closed_session_minutes(sessions)
+    row.away_minutes = sum_away_minutes(sessions)
+    # Prefer first session's office as the day label; keep latest if unset.
+    if row.office_location_id is None:
+        for s in sessions:
+            if s.office_location_id:
+                row.office_location_id = s.office_location_id
+                break
+
+
+async def _finalize_day_if_past(
+    session: AsyncSession,
+    row: AttendanceDay,
+    sessions: List[AttendanceSession],
+    policy: AttendancePolicy,
+) -> bool:
+    """For past IST dates, set final punctuality (+ checkout approval if needed).
+
+    Returns True if the row was mutated.
+    """
+    day = row.work_date
+    if day >= today_ist():
+        return False
+    if not sessions:
+        return False
+    # Already finalized to a terminal punctuality and approval settled or N/A.
+    punct_val = (
+        row.punctuality.value
+        if row.punctuality is not None and hasattr(row.punctuality, "value")
+        else None
+    )
+    if punct_val in ("ON_TIME", "UNDERTIME", "OVERTIME"):
+        # Still may need to open checkout approval once.
+        mutated = False
+        if (
+            policy.checkout_approval
+            and row.checkout_approval_status is None
+            and row.last_check_out_at is not None
+            and _open_session(sessions) is None
+        ):
+            row.checkout_approval_status = RequestStatus.PENDING
+            mutated = True
+        return mutated
+
+    _apply_day_summary_from_sessions(row, sessions)
+    day_holidays = await _holiday_dates_in_range(session, day, day)
+    expected_hours = hours_for_date(policy, day, holiday_dates=day_holidays)
+    worked = float(row.worked_minutes or 0.0)
+    row.punctuality = compute_punctuality(worked, expected_hours, policy.grace_min)
+    if (
+        policy.checkout_approval
+        and row.checkout_approval_status is None
+        and row.last_check_out_at is not None
+        and _open_session(sessions) is None
+    ):
+        row.checkout_approval_status = RequestStatus.PENDING
+    _touch(row)
+    session.add(row)
+    return True
+
+
+def _session_out(s: AttendanceSession) -> AttendanceSessionOut:
+    item = AttendanceSessionOut.model_validate(s)
+    item.location_id = s.office_location_id
+    return item
+
+
+async def _day_out(
+    session: AsyncSession,
+    row: AttendanceDay,
+    *,
+    policy: Optional[AttendancePolicy] = None,
+    commit_finalize: bool = True,
+    live_worked: bool = True,
+) -> AttendanceDayOut:
+    """Serialize a day.
+
+    live_worked=True (today / widget): worked_minutes includes open session to now.
+    live_worked=False (My Attendance): closed sessions only; open shown as \"Open\".
+    """
+    sessions = await _load_sessions(session, row.id)
+    if policy is None:
+        policy = await _get_policy(session)
+    mutated = await _finalize_day_if_past(session, row, sessions, policy)
+    if mutated and commit_finalize:
+        await session.commit()
+        await session.refresh(row)
+        sessions = await _load_sessions(session, row.id)
+
+    now = _utcnow_naive()
+    open_sess = _open_session(sessions)
+    is_today = row.work_date == today_ist()
+
     data = AttendanceDayOut.model_validate(row)
-    if row.worked_hours is not None:
-        data.worked_minutes = round(float(row.worked_hours) * 60.0, 2)
-    elif row.check_in_at and row.check_out_at:
-        delta = row.check_out_at - row.check_in_at
-        data.worked_minutes = round(delta.total_seconds() / 60.0, 2)
+    data.first_check_in_at = row.first_check_in_at
+    data.last_check_out_at = row.last_check_out_at
+    data.check_in_at = row.first_check_in_at
+    # While checked in (open session), hide last out so clients treat as "in".
+    data.check_out_at = None if open_sess else row.last_check_out_at
+    data.session_count = len(sessions)
+    data.has_open_session = open_sess is not None
+    data.open_check_in_at = open_sess.check_in_at if open_sess else None
+    data.sessions = [_session_out(s) for s in sessions]
+    data.away_minutes = (
+        float(row.away_minutes)
+        if row.away_minutes is not None
+        else sum_away_minutes(sessions)
+    )
+    closed_wm = (
+        sum_closed_session_minutes(sessions)
+        if sessions
+        else (float(row.worked_minutes) if row.worked_minutes is not None else None)
+    )
+    if live_worked and is_today and sessions:
+        wm = live_worked_minutes(sessions, now=now)
+    else:
+        wm = closed_wm
+    data.worked_minutes = wm
+    data.worked_hours = round(float(wm) / 60.0, 4) if wm is not None else None
+
+    if is_today and sessions:
+        data.punctuality = "IN_PROGRESS"
+    elif row.punctuality is not None:
+        data.punctuality = (
+            row.punctuality.value
+            if hasattr(row.punctuality, "value")
+            else str(row.punctuality)
+        )
     return data
 
 
@@ -713,7 +874,7 @@ async def get_today(
         .limit(1)
     )
     row = result.scalar_one_or_none()
-    return _day_out(row) if row else None
+    return await _day_out(session, row) if row else None
 
 
 @router.get("/my", response_model=List[AttendanceDayOut], dependencies=[_attendance_user])
@@ -736,7 +897,29 @@ async def get_my_range(
         )
         .order_by(AttendanceDay.work_date)
     )
-    return [_day_out(row) for row in result.scalars().all()]
+    rows = list(result.scalars().all())
+    policy = await _get_policy(session)
+    out = []
+    mutated_any = False
+    for row in rows:
+        sessions = await _load_sessions(session, row.id)
+        if await _finalize_day_if_past(session, row, sessions, policy):
+            mutated_any = True
+    if mutated_any:
+        await session.commit()
+        for row in rows:
+            await session.refresh(row)
+    for row in rows:
+        out.append(
+            await _day_out(
+                session,
+                row,
+                policy=policy,
+                commit_finalize=False,
+                live_worked=False,
+            )
+        )
+    return out
 
 
 # --- Check-in / check-out (no field visits) ------------------------------------
@@ -780,35 +963,50 @@ async def check_in(
         .limit(1)
     )
     row = existing.scalar_one_or_none()
-    if row is not None and row.check_in_at is not None:
-        raise HTTPException(status_code=400, detail="Already checked in today")
-
-    now = _utcnow_naive()
     if row is None:
         row = AttendanceDay(
             staff_id=staff_id,
             work_date=day,
             status=AttendanceDayStatus.PRESENT,
-            check_in_at=now,
-            check_in_lat=body.latitude,
-            check_in_lng=body.longitude,
-            check_in_selfie=body.selfie_url,
             office_location_id=location.id,
         )
         session.add(row)
+        await session.flush()
     else:
+        sessions = await _load_sessions(session, row.id)
+        if _open_session(sessions) is not None:
+            raise HTTPException(status_code=400, detail="Already checked in")
         row.status = AttendanceDayStatus.PRESENT
-        row.check_in_at = now
-        row.check_in_lat = body.latitude
-        row.check_in_lng = body.longitude
-        row.check_in_selfie = body.selfie_url
         row.office_location_id = location.id
+        # Mid-day re-entry: punctuality stays open until end of day.
+        row.punctuality = None
+        # Checkout approval only after finalization — clear premature PENDING.
+        if row.checkout_approval_status == RequestStatus.PENDING:
+            row.checkout_approval_status = None
+            row.checkout_decided_by = None
+            row.checkout_decided_at = None
+            row.checkout_decision_comment = None
         _touch(row)
         session.add(row)
 
+    now = _utcnow_naive()
+    punch = AttendanceSession(
+        attendance_day_id=row.id,
+        check_in_at=now,
+        check_in_lat=body.latitude,
+        check_in_lng=body.longitude,
+        office_location_id=location.id,
+        check_in_selfie=body.selfie_url,
+    )
+    session.add(punch)
+    await session.flush()
+    sessions = await _load_sessions(session, row.id)
+    _apply_day_summary_from_sessions(row, sessions)
+    _touch(row)
+    session.add(row)
     await session.commit()
     await session.refresh(row)
-    return _day_out(row)
+    return await _day_out(session, row, policy=policy, commit_finalize=False)
 
 
 @router.post("/check-out", response_model=AttendanceDayOut, dependencies=[_attendance_user])
@@ -827,18 +1025,20 @@ async def check_out(
         .limit(1)
     )
     row = existing.scalar_one_or_none()
-    if row is None or row.check_in_at is None:
-        raise HTTPException(status_code=400, detail="No check-in found for today")
-    if row.check_out_at is not None:
-        raise HTTPException(status_code=400, detail="Already checked out today")
+    if row is None:
+        raise HTTPException(status_code=400, detail="No open check-in session")
+    sessions = await _load_sessions(session, row.id)
+    open_sess = _open_session(sessions)
+    if open_sess is None:
+        raise HTTPException(status_code=400, detail="No open check-in session")
 
     if policy.require_selfie and not (body.selfie_url and body.selfie_url.strip()):
         raise HTTPException(status_code=400, detail="Selfie is required for check-out")
 
     wfh_today = await _has_approved_wfh(session, staff_id, day)
-    # Optional geofence on check-out when an office location is linked (skipped for approved WFH).
-    if row.office_location_id and not wfh_today:
-        location = await session.get(OfficeLocation, row.office_location_id)
+    loc_id = open_sess.office_location_id or row.office_location_id
+    if loc_id and not wfh_today:
+        location = await session.get(OfficeLocation, loc_id)
         if location is not None and location.is_active:
             allowed_m = effective_geofence_m(location.geofence_m, policy.geofence_m)
             distance_m = haversine_m(
@@ -855,27 +1055,23 @@ async def check_out(
                 )
 
     now = _utcnow_naive()
-    worked_minutes = (now - row.check_in_at).total_seconds() / 60.0
-    row.check_out_at = now
-    row.check_out_lat = body.latitude
-    row.check_out_lng = body.longitude
-    row.check_out_selfie = body.selfie_url
-    row.worked_hours = round(worked_minutes / 60.0, 4)
-    day_holidays = await _holiday_dates_in_range(session, day, day)
-    expected_hours = hours_for_date(policy, day, holiday_dates=day_holidays)
-    row.punctuality = compute_punctuality(
-        worked_minutes, expected_hours, policy.grace_min
-    )
+    open_sess.check_out_at = now
+    open_sess.check_out_lat = body.latitude
+    open_sess.check_out_lng = body.longitude
+    open_sess.check_out_selfie = body.selfie_url
+    session.add(open_sess)
+    await session.flush()
+
+    sessions = await _load_sessions(session, row.id)
+    _apply_day_summary_from_sessions(row, sessions)
     row.status = AttendanceDayStatus.PRESENT
-    if policy.checkout_approval:
-        row.checkout_approval_status = RequestStatus.PENDING
-    else:
-        row.checkout_approval_status = None
+    # Final punctuality + checkout approval happen on finalize (past dates / nightly).
+    row.punctuality = None
     _touch(row)
     session.add(row)
     await session.commit()
     await session.refresh(row)
-    return _day_out(row)
+    return await _day_out(session, row, policy=policy, commit_finalize=False)
 
 
 # --- Employee leave / WFH / balance -------------------------------------------
@@ -1199,6 +1395,9 @@ async def list_approvals(
         for r in rows:
             item = CheckoutApprovalOut.model_validate(r)
             item.staff_name = names.get(r.staff_id)
+            if r.worked_minutes is not None:
+                item.worked_minutes = float(r.worked_minutes)
+                item.worked_hours = round(float(r.worked_minutes) / 60.0, 4)
             data = item.model_dump(mode="json")
             st = (
                 r.checkout_approval_status.value
@@ -1437,6 +1636,216 @@ async def my_team(
     ]
 
 
+def _live_fmt_time(dt: datetime) -> str:
+    return to_ist(dt).strftime("%H:%M")
+
+
+def _live_last_activity(
+    check_in_at: Optional[datetime],
+    check_out_at: Optional[datetime],
+    office_name: Optional[str],
+) -> Optional[str]:
+    if check_out_at:
+        msg = f"Checked out {_live_fmt_time(check_out_at)}"
+    elif check_in_at:
+        msg = f"Checked in {_live_fmt_time(check_in_at)}"
+    else:
+        return None
+    if office_name:
+        return f"{msg} · {office_name}"
+    return msg
+
+
+@router.get("/live", response_model=LiveTrackerOut, dependencies=[_attendance_user])
+async def live_tracker(
+    date: Optional[DateOnly] = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+):
+    """Live attendance board for a calendar day (default: today IST)."""
+    from server import Staff
+
+    day: DateOnly = date if date is not None else today_ist()
+    if not isinstance(day, DateOnly):
+        raise HTTPException(status_code=400, detail="date must be YYYY-MM-DD")
+
+    is_admin = await _is_attendance_admin(session, current_user)
+    team_ids: Optional[List[str]] = None
+    if not is_admin:
+        linked = getattr(current_user, "linked_staff_id", None)
+        if not linked:
+            raise HTTPException(status_code=403, detail="Not enough permissions")
+        team_ids = await _direct_report_ids(session, linked)
+        if not team_ids:
+            raise HTTPException(status_code=403, detail="Not enough permissions")
+
+    staff_stmt = select(Staff).where(Staff.is_active.is_(True)).order_by(Staff.name)
+    if team_ids is not None:
+        staff_stmt = staff_stmt.where(Staff.id.in_(team_ids))
+    staff_rows = list((await session.execute(staff_stmt)).scalars().all())
+    staff_ids = [s.id for s in staff_rows]
+
+    policy = await _get_policy(session)
+    holiday_dates = await _holiday_dates_in_range(session, day, day)
+    scheduled_hours = hours_for_date(policy, day, holiday_dates=holiday_dates)
+    is_holiday = day in holiday_dates
+    is_off_day = scheduled_hours <= 0
+
+    day_by_staff: dict = {}
+    leave_staff: Set[str] = set()
+    wfh_staff: Set[str] = set()
+    office_names: dict = {}
+
+    if staff_ids:
+        day_res = await session.execute(
+            select(AttendanceDay).where(
+                AttendanceDay.work_date == day,
+                AttendanceDay.staff_id.in_(staff_ids),
+            )
+        )
+        for row in day_res.scalars().all():
+            day_by_staff[row.staff_id] = row
+
+        leave_res = await session.execute(
+            select(LeaveRequest.staff_id).where(
+                LeaveRequest.status == RequestStatus.APPROVED,
+                LeaveRequest.start_date <= day,
+                LeaveRequest.end_date >= day,
+                LeaveRequest.staff_id.in_(staff_ids),
+            )
+        )
+        leave_staff = {r[0] for r in leave_res.all()}
+
+        wfh_res = await session.execute(
+            select(WfhRequest.staff_id).where(
+                WfhRequest.status == RequestStatus.APPROVED,
+                WfhRequest.work_date == day,
+                WfhRequest.staff_id.in_(staff_ids),
+            )
+        )
+        wfh_staff = {r[0] for r in wfh_res.all()}
+
+        loc_ids = {
+            r.office_location_id
+            for r in day_by_staff.values()
+            if r.office_location_id
+        }
+        if loc_ids:
+            loc_res = await session.execute(
+                select(OfficeLocation).where(OfficeLocation.id.in_(list(loc_ids)))
+            )
+            office_names = {loc.id: loc.name for loc in loc_res.scalars().all()}
+
+    now = _utcnow_naive()
+    is_today = day == today_ist()
+    rows: List[LiveStaffRowOut] = []
+    present = absent = on_leave = wfh = off = 0
+
+    # Batch-load sessions for all attendance days on this date
+    sessions_by_day: dict = {}
+    if day_by_staff:
+        day_ids = [d.id for d in day_by_staff.values()]
+        sess_res = await session.execute(
+            select(AttendanceSession)
+            .where(AttendanceSession.attendance_day_id.in_(day_ids))
+            .order_by(AttendanceSession.check_in_at.asc())
+        )
+        for s in sess_res.scalars().all():
+            sessions_by_day.setdefault(s.attendance_day_id, []).append(s)
+
+    for staff in staff_rows:
+        att = day_by_staff.get(staff.id)
+        sessions = sessions_by_day.get(att.id, []) if att else []
+        open_sess = _open_session(sessions)
+        check_in = att.first_check_in_at if att else None
+        check_out = None if open_sess else (att.last_check_out_at if att else None)
+        if open_sess:
+            act_in, act_out = open_sess.check_in_at, None
+        elif sessions:
+            last = sessions[-1]
+            act_in, act_out = last.check_in_at, last.check_out_at
+        else:
+            act_in, act_out = check_in, check_out
+        office_name = (
+            office_names.get(att.office_location_id)
+            if att and att.office_location_id
+            else None
+        )
+
+        if staff.id in leave_staff:
+            status = "LEAVE"
+            on_leave += 1
+        elif staff.id in wfh_staff:
+            status = "WFH"
+            wfh += 1
+        elif check_in:
+            status = "PRESENT"
+            present += 1
+        elif is_off_day:
+            status = "HOLIDAY" if is_holiday else "WEEKLY_OFF"
+            off += 1
+        else:
+            status = "ABSENT"
+            absent += 1
+
+        punctuality = None
+        if att and sessions:
+            if is_today:
+                punctuality = "IN_PROGRESS"
+            elif att.punctuality is not None:
+                punctuality = (
+                    att.punctuality.value
+                    if hasattr(att.punctuality, "value")
+                    else str(att.punctuality)
+                )
+
+        checkout_status = None
+        if att and att.checkout_approval_status is not None:
+            checkout_status = (
+                att.checkout_approval_status.value
+                if hasattr(att.checkout_approval_status, "value")
+                else str(att.checkout_approval_status)
+            )
+
+        closed_wm = None
+        if sessions:
+            closed_wm = sum_closed_session_minutes(sessions)
+        elif att and att.worked_minutes is not None:
+            closed_wm = float(att.worked_minutes)
+        wm = (
+            live_worked_minutes(sessions, now=now)
+            if sessions and is_today
+            else closed_wm
+        )
+
+        rows.append(
+            LiveStaffRowOut(
+                staff_id=staff.id,
+                name=staff.name,
+                status=status,
+                check_in_at=check_in,
+                check_out_at=check_out,
+                last_activity=_live_last_activity(act_in, act_out, office_name),
+                worked_minutes=wm,
+                worked_minutes_closed=closed_wm,
+                has_open_session=open_sess is not None,
+                open_check_in_at=open_sess.check_in_at if open_sess else None,
+                punctuality=punctuality,
+                checkout_approval_status=checkout_status,
+            )
+        )
+
+    totals = LiveTotalsOut(
+        total=len(rows),
+        present=present,
+        absent=absent,
+        on_leave=on_leave,
+        wfh=wfh,
+        off=off,
+    )
+    return LiveTrackerOut(date=day, totals=totals, rows=rows)
+
+
 @router.get("/today-summary", response_model=TodaySummaryOut, dependencies=[_attendance_user])
 async def today_summary(
     session: AsyncSession = Depends(get_session),
@@ -1465,7 +1874,7 @@ async def today_summary(
         .select_from(AttendanceDay)
         .where(
             AttendanceDay.work_date == day,
-            AttendanceDay.check_in_at.is_not(None),
+            AttendanceDay.first_check_in_at.is_not(None),
         )
     )
     if team_ids is not None:

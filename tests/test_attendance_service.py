@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import sys
-from datetime import date
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,6 +23,9 @@ from attendance.service import (  # noqa: E402
     effective_geofence_m,
     haversine_m,
     hours_for_date,
+    live_worked_minutes,
+    sum_away_minutes,
+    sum_closed_session_minutes,
     weekday_code,
     week_of_month,
 )
@@ -103,6 +107,24 @@ def test_punctuality_weekday_within_grace():
     assert compute_punctuality(480, 8, 30) == PunctualityStatus.ON_TIME
     assert compute_punctuality(449, 8, 30) == PunctualityStatus.UNDERTIME
     assert compute_punctuality(511, 8, 30) == PunctualityStatus.OVERTIME
+
+
+def test_two_sessions_sum_and_away():
+    t0 = datetime(2026, 12, 10, 3, 30)  # 09:00 IST-ish UTC naive
+    s1 = SimpleNamespace(
+        check_in_at=t0,
+        check_out_at=t0 + timedelta(hours=3),
+    )
+    s2 = SimpleNamespace(
+        check_in_at=t0 + timedelta(hours=4),  # 1h away
+        check_out_at=t0 + timedelta(hours=7),
+    )
+    assert sum_closed_session_minutes([s1, s2]) == 360.0  # 3h + 3h
+    assert sum_away_minutes([s1, s2]) == 60.0
+    # Open second session: live includes progress
+    open_s2 = SimpleNamespace(check_in_at=s2.check_in_at, check_out_at=None)
+    now = s2.check_in_at + timedelta(hours=2)
+    assert live_worked_minutes([s1, open_s2], now=now) == 300.0  # 180 + 120
 
 
 def test_mon_sat_leave_is_5_5_days():

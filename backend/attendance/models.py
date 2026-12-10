@@ -131,6 +131,8 @@ class AttendancePolicy(SQLModel, table=True):
 
 
 class AttendanceDay(SQLModel, table=True):
+    """Daily summary. Punch pairs live on AttendanceSession."""
+
     __table_args__ = (
         UniqueConstraint("staff_id", "date", name="uq_attendanceday_staff_date"),
     )
@@ -148,15 +150,10 @@ class AttendanceDay(SQLModel, table=True):
         default=None,
         sa_column=Column(punctualitystatus_enum, nullable=True),
     )
-    check_in_at: Optional[datetime] = naive_dt(default=None)
-    check_out_at: Optional[datetime] = naive_dt(default=None)
-    check_in_lat: Optional[float] = None
-    check_in_lng: Optional[float] = None
-    check_out_lat: Optional[float] = None
-    check_out_lng: Optional[float] = None
-    check_in_selfie: Optional[str] = None
-    check_out_selfie: Optional[str] = None
-    worked_hours: Optional[float] = None
+    first_check_in_at: Optional[datetime] = naive_dt(default=None)
+    last_check_out_at: Optional[datetime] = naive_dt(default=None)
+    worked_minutes: Optional[float] = None  # sum of closed sessions
+    away_minutes: Optional[float] = None  # gaps between sessions
     office_location_id: Optional[str] = Field(default=None, foreign_key="officelocation.id")
     checkout_approval_status: Optional[RequestStatus] = Field(
         default=None,
@@ -172,6 +169,25 @@ class AttendanceDay(SQLModel, table=True):
     notes: Optional[str] = None
     created_at: datetime = naive_dt(default_factory=_utcnow_naive)
     updated_at: datetime = naive_dt(default_factory=_utcnow_naive)
+
+
+class AttendanceSession(SQLModel, table=True):
+    """One check-in → check-out pair within an AttendanceDay."""
+
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    attendance_day_id: str = Field(foreign_key="attendanceday.id", index=True)
+    check_in_at: datetime = naive_dt()
+    check_out_at: Optional[datetime] = naive_dt(default=None)
+    check_in_lat: Optional[float] = None
+    check_in_lng: Optional[float] = None
+    office_location_id: Optional[str] = Field(
+        default=None, foreign_key="officelocation.id"
+    )
+    check_in_selfie: Optional[str] = None
+    check_out_lat: Optional[float] = None
+    check_out_lng: Optional[float] = None
+    check_out_selfie: Optional[str] = None
+    created_at: datetime = naive_dt(default_factory=_utcnow_naive)
 
 
 class LeaveType(SQLModel, table=True):

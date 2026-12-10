@@ -788,11 +788,18 @@ def main() -> int:
             if r.status_code == 200:
                 day_id = r.json().get("id") or day_id
                 created_day_id = day_id or created_day_id
+                # Final checkout approval is deferred until day finalize (past dates).
                 record(
-                    "checkout status PENDING",
-                    "PENDING",
+                    "checkout not PENDING mid-day",
+                    "null/None",
                     str(r.json().get("checkout_approval_status")),
-                    r.json().get("checkout_approval_status") == "PENDING",
+                    r.json().get("checkout_approval_status") in (None, "null"),
+                )
+                record(
+                    "check-out punctuality IN_PROGRESS",
+                    "IN_PROGRESS",
+                    str(r.json().get("punctuality")),
+                    r.json().get("punctuality") == "IN_PROGRESS",
                 )
 
             r = requests.get(
@@ -805,27 +812,14 @@ def main() -> int:
             listed = False
             if r.status_code == 200:
                 listed = any(x.get("id") == day_id for x in r.json())
+            # Mid-day check-out should not appear as pending approval.
             record(
                 "checkout pending listed",
-                "present",
+                "missing",
                 "present" if listed else "missing",
-                listed,
+                not listed,
             )
-
-            r = requests.post(
-                f"{BASE}/api/attendance/approvals/checkout/{day_id}/approve",
-                headers=admin_h,
-                json={"comment": "checkout ok"},
-                timeout=30,
-            )
-            record("admin approve checkout", "200", str(r.status_code), r.status_code == 200)
-            if r.status_code == 200:
-                record(
-                    "checkout APPROVED",
-                    "APPROVED",
-                    str(r.json().get("checkout_approval_status")),
-                    r.json().get("checkout_approval_status") == "APPROVED",
-                )
+            # Approval of final checkout happens after day finalize — skip mid-day approve.
 
         r = requests.get(f"{BASE}/api/attendance/today-summary", headers=admin_h, timeout=30)
         record("admin today-summary", "200", str(r.status_code), r.status_code == 200)
@@ -877,6 +871,13 @@ def main() -> int:
                     )
                     # Never delete real attendance — only the day this run created.
                     if created_day_id:
+                        await conn.execute(
+                            text(
+                                "DELETE FROM attendancesession "
+                                "WHERE attendance_day_id = :id"
+                            ),
+                            {"id": created_day_id},
+                        )
                         await conn.execute(
                             text("DELETE FROM attendanceday WHERE id = :id"),
                             {"id": created_day_id},

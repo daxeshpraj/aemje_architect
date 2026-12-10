@@ -156,8 +156,11 @@ def main() -> int:
             skip_check(f"{punch_label} double check-in")
             skip_check(f"{punch_label} check-out")
             skip_check("check-out worked_minutes present")
-            skip_check("check-out punctuality set")
-            skip_check("short shift marked UNDERTIME")
+            skip_check("check-out punctuality IN_PROGRESS")
+            skip_check("re-check-in after check-out")
+            skip_check("two sessions sum worked_minutes")
+            skip_check("away_minutes computed")
+            skip_check("check-out without open session refused")
             skip_check(f"{punch_label} GET /attendance/my")
             skip_check("my range includes today row")
         else:
@@ -261,10 +264,12 @@ def main() -> int:
                 timeout=30,
             )
             record(f"{punch_label} check-out", "200", str(r.status_code), r.status_code == 200)
+            first_worked = None
             if r.status_code == 200:
                 body = r.json()
                 wm = body.get("worked_minutes")
                 punct = body.get("punctuality")
+                first_worked = wm if isinstance(wm, (int, float)) else None
                 record(
                     "check-out worked_minutes present",
                     "number",
@@ -272,19 +277,94 @@ def main() -> int:
                     isinstance(wm, (int, float)),
                 )
                 record(
-                    "check-out punctuality set",
-                    "ON_TIME|UNDERTIME|OVERTIME",
+                    "check-out punctuality IN_PROGRESS",
+                    "IN_PROGRESS",
                     str(punct),
-                    punct in {"ON_TIME", "UNDERTIME", "OVERTIME"},
+                    punct == "IN_PROGRESS",
                 )
-                # Near-zero shift should be undertime vs 8h std.
-                if isinstance(wm, (int, float)):
-                    record(
-                        "short shift marked UNDERTIME",
-                        "UNDERTIME",
-                        str(punct),
-                        punct == "UNDERTIME",
-                    )
+
+            # Re-check-in after check-out allowed
+            import time as _time
+
+            _time.sleep(1)
+            r = requests.post(
+                f"{BASE}/api/attendance/check-in",
+                headers=punch_h,
+                json={
+                    "office_location_id": location_id,
+                    "latitude": OFFICE_LAT,
+                    "longitude": OFFICE_LNG,
+                    "selfie_url": "/uploads/selfies/test-checkin-2.png",
+                },
+                timeout=30,
+            )
+            record(
+                "re-check-in after check-out",
+                "200",
+                str(r.status_code),
+                r.status_code == 200,
+            )
+            if r.status_code == 200:
+                day_id = r.json().get("id") or day_id
+                created_day_id = day_id
+                record(
+                    "session_count after re-check-in",
+                    ">=2",
+                    str(r.json().get("session_count")),
+                    int(r.json().get("session_count") or 0) >= 2,
+                )
+
+            _time.sleep(1)
+            r = requests.post(
+                f"{BASE}/api/attendance/check-out",
+                headers=punch_h,
+                json={
+                    "latitude": OFFICE_LAT,
+                    "longitude": OFFICE_LNG,
+                    "selfie_url": "/uploads/selfies/test-checkout-2.png",
+                },
+                timeout=30,
+            )
+            if r.status_code == 200:
+                body = r.json()
+                wm2 = body.get("worked_minutes")
+                away = body.get("away_minutes")
+                record(
+                    "two sessions sum worked_minutes",
+                    ">= first session",
+                    str(wm2),
+                    isinstance(wm2, (int, float))
+                    and (first_worked is None or float(wm2) >= float(first_worked)),
+                )
+                record(
+                    "away_minutes computed",
+                    ">=0",
+                    str(away),
+                    isinstance(away, (int, float)) and float(away) >= 0,
+                )
+                day_id = body.get("id") or day_id
+                created_day_id = day_id
+            else:
+                record("two sessions sum worked_minutes", "200 checkout", str(r.status_code), False)
+                record("away_minutes computed", "200 checkout", str(r.status_code), False)
+
+            # Check-out without open session refused
+            r = requests.post(
+                f"{BASE}/api/attendance/check-out",
+                headers=punch_h,
+                json={
+                    "latitude": OFFICE_LAT,
+                    "longitude": OFFICE_LNG,
+                    "selfie_url": "/uploads/selfies/test-checkout-3.png",
+                },
+                timeout=30,
+            )
+            record(
+                "check-out without open session refused",
+                "400",
+                str(r.status_code),
+                r.status_code == 400,
+            )
 
             # GET /attendance/my?from=&to= includes today's row
             from datetime import date, timedelta
@@ -332,6 +412,13 @@ def main() -> int:
                 eng = create_async_engine(db_url)
                 async with eng.begin() as conn:
                     if created_day_id:
+                        await conn.execute(
+                            text(
+                                "DELETE FROM attendancesession "
+                                "WHERE attendance_day_id = :id"
+                            ),
+                            {"id": created_day_id},
+                        )
                         await conn.execute(
                             text("DELETE FROM attendanceday WHERE id = :id"),
                             {"id": created_day_id},

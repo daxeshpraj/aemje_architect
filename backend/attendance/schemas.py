@@ -205,6 +205,26 @@ class CheckOutRequest(BaseModel):
     selfie_url: Optional[str] = None
 
 
+class AttendanceSessionOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
+
+    id: str
+    attendance_day_id: str
+    check_in_at: datetime
+    check_out_at: Optional[datetime] = None
+    check_in_lat: Optional[float] = None
+    check_in_lng: Optional[float] = None
+    office_location_id: Optional[str] = Field(
+        default=None, validation_alias="office_location_id"
+    )
+    location_id: Optional[str] = None
+    check_in_selfie: Optional[str] = None
+    check_out_lat: Optional[float] = None
+    check_out_lng: Optional[float] = None
+    check_out_selfie: Optional[str] = None
+    created_at: datetime
+
+
 class AttendanceDayOut(BaseModel):
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 
@@ -213,19 +233,25 @@ class AttendanceDayOut(BaseModel):
     date: DateOnly = Field(validation_alias="work_date")
     status: str
     punctuality: Optional[str] = None
-    check_in_at: Optional[datetime] = None
-    check_out_at: Optional[datetime] = None
-    check_in_lat: Optional[float] = None
-    check_in_lng: Optional[float] = None
-    check_out_lat: Optional[float] = None
-    check_out_lng: Optional[float] = None
-    check_in_selfie: Optional[str] = None
-    check_out_selfie: Optional[str] = None
-    worked_hours: Optional[float] = None
+    # Summary aliases used by Live Tracker / Reports / widget
+    check_in_at: Optional[datetime] = Field(
+        default=None, validation_alias="first_check_in_at"
+    )
+    check_out_at: Optional[datetime] = Field(
+        default=None, validation_alias="last_check_out_at"
+    )
+    first_check_in_at: Optional[datetime] = None
+    last_check_out_at: Optional[datetime] = None
     worked_minutes: Optional[float] = None
+    away_minutes: Optional[float] = None
+    worked_hours: Optional[float] = None  # derived: worked_minutes / 60
+    open_check_in_at: Optional[datetime] = None  # current open session start (if any)
     office_location_id: Optional[str] = None
     checkout_approval_status: Optional[str] = None
     notes: Optional[str] = None
+    session_count: int = 0
+    has_open_session: bool = False
+    sessions: List[AttendanceSessionOut] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 
@@ -302,11 +328,16 @@ class CheckoutApprovalOut(BaseModel):
     id: str
     staff_id: str
     date: DateOnly = Field(validation_alias="work_date")
-    check_in_at: Optional[datetime] = None
-    check_out_at: Optional[datetime] = None
+    check_in_at: Optional[datetime] = Field(
+        default=None, validation_alias="first_check_in_at"
+    )
+    check_out_at: Optional[datetime] = Field(
+        default=None, validation_alias="last_check_out_at"
+    )
     checkout_approval_status: Optional[str] = None
     office_location_id: Optional[str] = None
     worked_hours: Optional[float] = None
+    worked_minutes: Optional[float] = None
     notes: Optional[str] = None
     decided_by: Optional[str] = Field(
         default=None, validation_alias="checkout_decided_by"
@@ -344,3 +375,33 @@ class TodaySummaryOut(BaseModel):
     checked_in: int
     on_leave: int
     wfh: int
+
+
+class LiveTotalsOut(BaseModel):
+    total: int
+    present: int
+    absent: int
+    on_leave: int
+    wfh: int
+    off: int
+
+
+class LiveStaffRowOut(BaseModel):
+    staff_id: str
+    name: str
+    status: str
+    check_in_at: Optional[datetime] = None
+    check_out_at: Optional[datetime] = None
+    last_activity: Optional[str] = None
+    worked_minutes: Optional[float] = None  # closed + open live (when date is today)
+    worked_minutes_closed: Optional[float] = None
+    has_open_session: bool = False
+    open_check_in_at: Optional[datetime] = None
+    punctuality: Optional[str] = None
+    checkout_approval_status: Optional[str] = None
+
+
+class LiveTrackerOut(BaseModel):
+    date: DateOnly
+    totals: LiveTotalsOut
+    rows: List[LiveStaffRowOut]

@@ -1,14 +1,17 @@
 """
 Manual smoke tests for reporting-manager approvals.
-Never prints tokens or passwords. Only deletes rows this run creates; restores staff.reports_to.
+Never prints tokens or passwords. Only deletes rows this run creates;
+restores staff.reports_to and LeaveBalance snapshots.
 No field visits. Do not start/restart servers.
 """
 from __future__ import annotations
 
+import asyncio
 import getpass
 import os
 import sys
 from datetime import date, timedelta
+from pathlib import Path
 
 import requests
 
@@ -94,14 +97,66 @@ def main() -> int:
     leave_ids: list[str] = []
     # Restore reports_to for staff we change
     reports_to_before: dict[str, str | None] = {}
+    # (staff_id, year) -> LeaveBalance snapshot before this run
+    balance_db_before: dict[tuple[str, int], dict] = {}
 
     def record(check: str, expected: str, got: str, ok: bool) -> None:
         results.append((check, expected, got, "PASS" if ok else "FAIL"))
 
     week = next_monday_on_or_after(date.today() + timedelta(days=7))
     leave_day = week + timedelta(days=1)  # Tuesday
+    day2 = leave_day + timedelta(days=1)
+    day3 = leave_day + timedelta(days=2)
+    day4 = leave_day + timedelta(days=3)
+    years_touched = {leave_day.year, day2.year, day3.year, day4.year}
+    balance_staff_ids = {
+        sid
+        for sid in (manager_staff_id, report_staff_id, other_staff_id)
+        if sid
+    }
+
+    repo = Path(__file__).resolve().parents[1]
+    backend_dir = repo / "backend"
+    if str(backend_dir) not in sys.path:
+        sys.path.insert(0, str(backend_dir))
+    db_url = None
 
     try:
+        from dotenv import load_dotenv
+        from sqlalchemy import text
+        from sqlalchemy.ext.asyncio import create_async_engine
+
+        load_dotenv(backend_dir / ".env")
+        db_url = os.environ.get("DATABASE_URL")
+
+        async def _read_balance(staff_id: str, year: int):
+            eng = create_async_engine(db_url)
+            async with eng.connect() as conn:
+                r = await conn.execute(
+                    text(
+                        """
+                        SELECT id, staff_id, year, entitled, used, unpaid
+                        FROM leavebalance
+                        WHERE staff_id = :sid AND year = :y
+                        """
+                    ),
+                    {"sid": staff_id, "y": year},
+                )
+                row = r.mappings().first()
+            await eng.dispose()
+            return dict(row) if row else None
+
+        if db_url:
+            for sid in sorted(balance_staff_ids):
+                for y in sorted(years_touched):
+                    snap = asyncio.run(_read_balance(sid, y))
+                    if snap is not None:
+                        balance_db_before[(sid, y)] = snap
+            print(
+                "LeaveBalance BEFORE:",
+                balance_db_before or "(no rows for touched staff/years)",
+            )
+
         # Snapshot + set reporting line: report → manager
         for sid in {manager_staff_id, report_staff_id, other_staff_id}:
             if not sid:
@@ -182,7 +237,6 @@ def main() -> int:
         record("manager approve direct report", "200", str(r.status_code), r.status_code == 200)
 
         # Second leave by report for own-approve / non-report tests
-        day2 = leave_day + timedelta(days=1)
         r = requests.post(
             f"{BASE}/api/attendance/leaves",
             headers=report_h,
@@ -200,7 +254,6 @@ def main() -> int:
 
         # Manager cannot approve own request → 403
         # Create leave as manager for themselves
-        day3 = leave_day + timedelta(days=2)
         r = requests.post(
             f"{BASE}/api/attendance/leaves",
             headers=manager_h,
@@ -253,7 +306,6 @@ def main() -> int:
                         json=other_body,
                         timeout=30,
                     )
-            day4 = leave_day + timedelta(days=3)
             r = requests.post(
                 f"{BASE}/api/attendance/leaves",
                 headers=other_h,
@@ -325,19 +377,12 @@ def main() -> int:
                 )
 
     finally:
-        # Delete only leaves created this run
+        # Delete only leaves created this run; restore LeaveBalance snapshots
         try:
-            import asyncio
-            from pathlib import Path
-
             from dotenv import load_dotenv
             from sqlalchemy import text
             from sqlalchemy.ext.asyncio import create_async_engine
 
-            repo = Path(__file__).resolve().parents[1]
-            backend_dir = repo / "backend"
-            if str(backend_dir) not in sys.path:
-                sys.path.insert(0, str(backend_dir))
             load_dotenv(backend_dir / ".env")
             db_url = os.environ.get("DATABASE_URL")
 
@@ -355,13 +400,57 @@ def main() -> int:
                             "WHERE reason LIKE '__test_mgr_%'"
                         )
                     )
+                    # Restore or delete LeaveBalance for every staff/year this test touched
+                    for sid in sorted(balance_staff_ids):
+                        for y in sorted(years_touched):
+                            key = (sid, y)
+                            if key in balance_db_before:
+                                snap = balance_db_before[key]
+                                await conn.execute(
+                                    text(
+                                        """
+                                        UPDATE leavebalance
+                                        SET entitled = :e, used = :u, unpaid = :up,
+                                            updated_at = NOW()
+                                        WHERE id = :id
+                                        """
+                                    ),
+                                    {
+                                        "e": float(snap.get("entitled") or 0),
+                                        "u": float(snap.get("used") or 0),
+                                        "up": float(snap.get("unpaid") or 0),
+                                        "id": snap["id"],
+                                    },
+                                )
+                                print(f"LeaveBalance {sid[:8]}… year {y}: RESTORED {snap}")
+                            else:
+                                await conn.execute(
+                                    text(
+                                        """
+                                        DELETE FROM leavebalance
+                                        WHERE staff_id = :sid AND year = :y
+                                        """
+                                    ),
+                                    {"sid": sid, "y": y},
+                                )
+                                print(
+                                    f"LeaveBalance {sid[:8]}… year {y}: "
+                                    "DELETED (test-created / absent before)"
+                                )
                 await eng.dispose()
 
             if db_url:
                 asyncio.run(_cleanup())
-                record("cleanup test leaves", "done", "done", True)
+                record("cleanup leaves + LeaveBalance", "done", "done", True)
+            else:
+                record("cleanup leaves + LeaveBalance", "done", "no DATABASE_URL", False)
         except Exception as e:
-            record("cleanup test leaves", "ok", f"error:{type(e).__name__}", False)
+            record(
+                "cleanup leaves + LeaveBalance",
+                "ok",
+                f"error:{type(e).__name__}",
+                False,
+            )
 
         # Restore reports_to
         for sid, prev in reports_to_before.items():

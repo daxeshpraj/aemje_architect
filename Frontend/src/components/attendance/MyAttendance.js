@@ -1,8 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import axios from "axios";
 import { toast } from "sonner";
 import {
   CalendarDays,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Home,
   Loader2,
@@ -115,12 +117,22 @@ function PunctualityBadge({ value }) {
     ON_TIME: "bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300",
     UNDERTIME: "bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300",
     OVERTIME: "bg-blue-100 text-blue-800 dark:bg-blue-900/40 dark:text-blue-300",
+    IN_PROGRESS: "bg-sky-100 text-sky-800 dark:bg-sky-900/40 dark:text-sky-300",
   };
+  const label = s === "IN_PROGRESS" ? "In progress" : s.replace("_", " ");
   return (
     <span className={`inline-flex px-2 py-0.5 rounded-full text-xs font-medium ${colors[s] || "bg-gray-100 text-gray-700"}`}>
-      {s.replace("_", " ")}
+      {label}
     </span>
   );
+}
+
+function formatMinutes(mins) {
+  if (mins == null || Number.isNaN(Number(mins))) return "—";
+  const m = Math.max(0, Number(mins));
+  const h = Math.floor(m / 60);
+  const rem = Math.round(m % 60);
+  return `${h}h ${String(rem).padStart(2, "0")}m`;
 }
 
 export default function MyAttendance() {
@@ -150,6 +162,16 @@ export default function MyAttendance() {
   const [wfhDates, setWfhDates] = useState(toISODate(today));
   const [wfhReason, setWfhReason] = useState("");
   const [saving, setSaving] = useState(false);
+  const [expandedDays, setExpandedDays] = useState(() => new Set());
+
+  const toggleDay = (id) => {
+    setExpandedDays((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   const applyPreset = (id) => {
     setPreset(id);
@@ -235,11 +257,18 @@ export default function MyAttendance() {
   }, [leaveOpen, leaveForm.start_date, leaveForm.end_date, leaveForm.half_day]);
 
   const summary = useMemo(() => {
-    const present = days.filter((d) => d.status === "PRESENT" || d.check_in_at).length;
-    const withHours = days.filter((d) => d.worked_hours != null);
+    const present = days.filter(
+      (d) => d.status === "PRESENT" || d.check_in_at || d.first_check_in_at
+    ).length;
+    const withHours = days.filter(
+      (d) => d.worked_minutes != null || d.worked_hours != null
+    );
     const avg =
       withHours.length > 0
-        ? withHours.reduce((s, d) => s + Number(d.worked_hours || 0), 0) / withHours.length
+        ? withHours.reduce((s, d) => {
+            if (d.worked_minutes != null) return s + Number(d.worked_minutes) / 60;
+            return s + Number(d.worked_hours || 0);
+          }, 0) / withHours.length
         : 0;
     const leaveCount = leaves.filter((l) => {
       if (l.status !== "APPROVED" && l.status !== "PENDING") return false;
@@ -451,38 +480,115 @@ export default function MyAttendance() {
           <Table>
             <TableHeader>
               <TableRow>
+                <TableHead className="w-8" />
                 <TableHead>Date</TableHead>
                 <TableHead>Status</TableHead>
-                <TableHead>Check-in</TableHead>
-                <TableHead>Check-out</TableHead>
-                <TableHead>Hours</TableHead>
+                <TableHead>First in</TableHead>
+                <TableHead>Last out</TableHead>
+                <TableHead>Worked</TableHead>
+                <TableHead>Away</TableHead>
                 <TableHead>Punctuality</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {days.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={6} className="text-center text-gray-500 py-8">
+                  <TableCell colSpan={8} className="text-center text-gray-500 py-8">
                     No attendance rows in this range
                   </TableCell>
                 </TableRow>
               ) : (
-                days.map((row) => (
-                  <TableRow key={row.id}>
-                    <TableCell className="font-mono text-sm">{row.date}</TableCell>
-                    <TableCell>
-                      <StatusBadge status={row.status} />
-                    </TableCell>
-                    <TableCell>{formatTime(row.check_in_at)}</TableCell>
-                    <TableCell>{formatTime(row.check_out_at)}</TableCell>
-                    <TableCell>
-                      {row.worked_hours != null ? Number(row.worked_hours).toFixed(2) : "—"}
-                    </TableCell>
-                    <TableCell>
-                      <PunctualityBadge value={row.punctuality} />
-                    </TableCell>
-                  </TableRow>
-                ))
+                days.map((row) => {
+                  const open = expandedDays.has(row.id);
+                  const sessions = row.sessions || [];
+                  return (
+                    <Fragment key={row.id}>
+                      <TableRow
+                        className="cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-800/50"
+                        onClick={() => toggleDay(row.id)}
+                      >
+                        <TableCell className="pr-0">
+                          {sessions.length > 0 ? (
+                            open ? (
+                              <ChevronDown className="w-4 h-4 text-gray-400" />
+                            ) : (
+                              <ChevronRight className="w-4 h-4 text-gray-400" />
+                            )
+                          ) : (
+                            <span className="inline-block w-4" />
+                          )}
+                        </TableCell>
+                        <TableCell className="font-mono text-sm">{row.date}</TableCell>
+                        <TableCell>
+                          <StatusBadge status={row.status} />
+                        </TableCell>
+                        <TableCell>
+                          {formatTime(row.first_check_in_at || row.check_in_at)}
+                        </TableCell>
+                        <TableCell>
+                          {formatTime(
+                            row.has_open_session
+                              ? null
+                              : row.last_check_out_at || row.check_out_at
+                          )}
+                        </TableCell>
+                        <TableCell>
+                          {Number(row.worked_minutes) > 0
+                            ? formatMinutes(row.worked_minutes)
+                            : row.has_open_session
+                              ? "—"
+                              : formatMinutes(row.worked_minutes)}
+                          {row.has_open_session ? (
+                            <span className="ml-1 text-[11px] text-emerald-600 dark:text-emerald-400">
+                              + Open
+                            </span>
+                          ) : null}
+                        </TableCell>
+                        <TableCell>{formatMinutes(row.away_minutes)}</TableCell>
+                        <TableCell>
+                          <PunctualityBadge value={row.punctuality} />
+                        </TableCell>
+                      </TableRow>
+                      {open && sessions.length > 0
+                        ? sessions.map((s, idx) => (
+                            <TableRow
+                              key={s.id}
+                              className="bg-gray-50/80 dark:bg-gray-900/60 text-sm"
+                            >
+                              <TableCell />
+                              <TableCell
+                                colSpan={2}
+                                className="text-xs text-gray-500 pl-8"
+                              >
+                                Session {idx + 1}
+                              </TableCell>
+                              <TableCell>{formatTime(s.check_in_at)}</TableCell>
+                              <TableCell>{formatTime(s.check_out_at)}</TableCell>
+                              <TableCell colSpan={3} className="text-xs text-gray-500">
+                                {s.check_out_at
+                                  ? formatMinutes(
+                                      (new Date(
+                                        s.check_out_at.endsWith("Z") ||
+                                        s.check_out_at.includes("+")
+                                          ? s.check_out_at
+                                          : `${s.check_out_at}Z`
+                                      ) -
+                                        new Date(
+                                          s.check_in_at.endsWith("Z") ||
+                                          s.check_in_at.includes("+")
+                                            ? s.check_in_at
+                                            : `${s.check_in_at}Z`
+                                        )) /
+                                        60000
+                                    )
+                                  : "Open"}
+                              </TableCell>
+                            </TableRow>
+                          ))
+                        : null}
+                    </Fragment>
+                  );
+                })
               )}
             </TableBody>
           </Table>
