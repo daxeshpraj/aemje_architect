@@ -473,7 +473,7 @@ function App() {
           allowedModules.includes("attendance") && !!user.has_direct_reports
         );
       }
-      if (pageId === "attendance-live") {
+      if (pageId === "attendance-live" || pageId === "attendance-reports") {
         if (user.role === "ADMIN" || allowedModules.includes("attendance-admin")) return true;
         return (
           allowedModules.includes("attendance") && !!user.has_direct_reports
@@ -531,6 +531,7 @@ function App() {
     const filterSub = (sub) => {
       if (sub.id === "team-approvals") return isAllowedPage("team-approvals");
       if (sub.id === "attendance-live") return isAllowedPage("attendance-live");
+      if (sub.id === "attendance-reports") return isAllowedPage("attendance-reports");
       if (user.role === "ADMIN" && sub.id === "team-approvals") return false;
       if (user.role === "ADMIN") return true;
       return isAllowedPage(sub.id);

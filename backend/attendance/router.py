@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from datetime import date as DateOnly
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from sqlalchemy import extract, func, select
@@ -22,6 +22,12 @@ from attendance.models import (
     RequestStatus,
     WfhRequest,
     _utcnow_naive,
+)
+from attendance.report_util import (
+    excel_response,
+    iter_dates,
+    report_filename,
+    working_days_fraction,
 )
 from attendance.service import (
     apply_leave_days_to_balance,
@@ -1908,3 +1914,559 @@ async def today_summary(
         on_leave=int(on_leave),
         wfh=int(wfh),
     )
+
+
+# --- Reports (admin = all; manager = team; else 403) ---------------------------
+
+async def _report_scope_staff_ids(
+    session: AsyncSession,
+    current_user,
+    staff_id: Optional[str],
+) -> Tuple[List[str], Dict[str, str]]:
+    """Active staff ids + names visible to the caller. 403 if neither admin nor manager."""
+    from server import Staff
+
+    is_admin = await _is_attendance_admin(session, current_user)
+    team_ids: Optional[List[str]] = None
+    if not is_admin:
+        linked = getattr(current_user, "linked_staff_id", None)
+        if not linked:
+            raise HTTPException(status_code=403, detail="Not enough permissions")
+        team_ids = await _direct_report_ids(session, linked)
+        if not team_ids:
+            raise HTTPException(status_code=403, detail="Not enough permissions")
+
+    stmt = select(Staff).where(Staff.is_active.is_(True)).order_by(Staff.name)
+    if team_ids is not None:
+        stmt = stmt.where(Staff.id.in_(team_ids))
+    if staff_id:
+        if team_ids is not None and staff_id not in team_ids:
+            raise HTTPException(status_code=403, detail="Not enough permissions")
+        stmt = stmt.where(Staff.id == staff_id)
+    rows = list((await session.execute(stmt)).scalars().all())
+    return [s.id for s in rows], {s.id: s.name for s in rows}
+
+
+async def _finalize_days_in_range(
+    session: AsyncSession,
+    staff_ids: List[str],
+    start: DateOnly,
+    end: DateOnly,
+    policy: AttendancePolicy,
+) -> List[AttendanceDay]:
+    if not staff_ids:
+        return []
+    result = await session.execute(
+        select(AttendanceDay).where(
+            AttendanceDay.staff_id.in_(staff_ids),
+            AttendanceDay.work_date >= start,
+            AttendanceDay.work_date <= end,
+        )
+    )
+    days = list(result.scalars().all())
+    mutated = False
+    for row in days:
+        sessions = await _load_sessions(session, row.id)
+        if await _finalize_day_if_past(session, row, sessions, policy):
+            mutated = True
+    if mutated:
+        await session.commit()
+        for row in days:
+            await session.refresh(row)
+    return days
+
+
+def _punct_val(p) -> Optional[str]:
+    if p is None:
+        return None
+    return p.value if hasattr(p, "value") else str(p)
+
+
+@router.get("/reports/summary", dependencies=[_attendance_user])
+async def report_summary(
+    from_date: DateOnly = Query(..., alias="from"),
+    to_date: DateOnly = Query(..., alias="to"),
+    staff_id: Optional[str] = Query(default=None),
+    format: Optional[str] = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+):
+    if to_date < from_date:
+        raise HTTPException(status_code=400, detail="'to' must be on or after 'from'")
+    staff_ids, names = await _report_scope_staff_ids(session, current_user, staff_id)
+    policy = await _get_policy(session)
+    holidays = await _holiday_dates_in_range(session, from_date, to_date)
+    wd_frac = working_days_fraction(policy, from_date, to_date, holidays)
+
+    days = await _finalize_days_in_range(session, staff_ids, from_date, to_date, policy)
+    days_by_staff: Dict[str, List[AttendanceDay]] = {sid: [] for sid in staff_ids}
+    for d in days:
+        days_by_staff.setdefault(d.staff_id, []).append(d)
+
+    # Leaves overlapping range
+    leave_rows: List[LeaveRequest] = []
+    leave_types: Dict[str, LeaveType] = {}
+    if staff_ids:
+        lr = await session.execute(
+            select(LeaveRequest).where(
+                LeaveRequest.staff_id.in_(staff_ids),
+                LeaveRequest.start_date <= to_date,
+                LeaveRequest.end_date >= from_date,
+            )
+        )
+        leave_rows = list(lr.scalars().all())
+        type_ids = {r.leave_type_id for r in leave_rows}
+        if type_ids:
+            tr = await session.execute(select(LeaveType).where(LeaveType.id.in_(list(type_ids))))
+            leave_types = {t.id: t for t in tr.scalars().all()}
+
+    wfh_rows: List[WfhRequest] = []
+    if staff_ids:
+        wr = await session.execute(
+            select(WfhRequest).where(
+                WfhRequest.staff_id.in_(staff_ids),
+                WfhRequest.work_date >= from_date,
+                WfhRequest.work_date <= to_date,
+            )
+        )
+        wfh_rows = list(wr.scalars().all())
+
+    leave_approved_days: Dict[str, float] = {sid: 0.0 for sid in staff_ids}
+    leave_pending_days: Dict[str, float] = {sid: 0.0 for sid in staff_ids}
+    unpaid_days: Dict[str, float] = {sid: 0.0 for sid in staff_ids}
+    leave_dates_approved: Dict[str, Set[DateOnly]] = {sid: set() for sid in staff_ids}
+    for lv in leave_rows:
+        days_v = float(lv.days or 0)
+        if lv.status == RequestStatus.APPROVED:
+            leave_approved_days[lv.staff_id] = leave_approved_days.get(lv.staff_id, 0) + days_v
+            lt = leave_types.get(lv.leave_type_id)
+            if lt is not None and not lt.is_paid:
+                unpaid_days[lv.staff_id] = unpaid_days.get(lv.staff_id, 0) + days_v
+            # Mark calendar dates covered (for absent calc)
+            cursor = max(lv.start_date, from_date)
+            end = min(lv.end_date, to_date)
+            while cursor <= end:
+                leave_dates_approved.setdefault(lv.staff_id, set()).add(cursor)
+                cursor += timedelta(days=1)
+        elif lv.status == RequestStatus.PENDING:
+            leave_pending_days[lv.staff_id] = leave_pending_days.get(lv.staff_id, 0) + days_v
+
+    wfh_approved: Dict[str, int] = {sid: 0 for sid in staff_ids}
+    wfh_pending: Dict[str, int] = {sid: 0 for sid in staff_ids}
+    wfh_dates_approved: Dict[str, Set[DateOnly]] = {sid: set() for sid in staff_ids}
+    for w in wfh_rows:
+        if w.status == RequestStatus.APPROVED:
+            wfh_approved[w.staff_id] = wfh_approved.get(w.staff_id, 0) + 1
+            wfh_dates_approved.setdefault(w.staff_id, set()).add(w.work_date)
+        elif w.status == RequestStatus.PENDING:
+            wfh_pending[w.staff_id] = wfh_pending.get(w.staff_id, 0) + 1
+
+    out = []
+    for sid in staff_ids:
+        staff_days = days_by_staff.get(sid, [])
+        present_dates = {
+            d.work_date for d in staff_days if d.first_check_in_at is not None
+        }
+        present_count = len(present_dates)
+        worked_vals = [
+            float(d.worked_minutes)
+            for d in staff_days
+            if d.worked_minutes is not None
+        ]
+        away_vals = [
+            float(d.away_minutes or 0)
+            for d in staff_days
+            if d.away_minutes is not None
+        ]
+        avg_hours = (
+            round((sum(worked_vals) / len(worked_vals)) / 60.0, 2)
+            if worked_vals
+            else 0.0
+        )
+        undertime = sum(
+            1 for d in staff_days if _punct_val(d.punctuality) == "UNDERTIME"
+        )
+        overtime = sum(
+            1 for d in staff_days if _punct_val(d.punctuality) == "OVERTIME"
+        )
+        total_away_hours = round(sum(away_vals) / 60.0, 2) if away_vals else 0.0
+
+        absent = 0
+        for day in iter_dates(from_date, to_date):
+            hrs = hours_for_date(policy, day, holiday_dates=holidays)
+            if hrs <= 0:
+                continue
+            if day in present_dates:
+                continue
+            if day in leave_dates_approved.get(sid, set()):
+                continue
+            if day in wfh_dates_approved.get(sid, set()):
+                continue
+            absent += 1
+
+        out.append(
+            {
+                "staff_id": sid,
+                "staff_name": names.get(sid),
+                "working_days": wd_frac,
+                "present_days": present_count,
+                "absent_days": absent,
+                "avg_worked_hours": avg_hours,
+                "undertime_count": undertime,
+                "overtime_count": overtime,
+                "total_away_hours": total_away_hours,
+                "leaves_approved_days": round(leave_approved_days.get(sid, 0), 2),
+                "leaves_pending_days": round(leave_pending_days.get(sid, 0), 2),
+                "unpaid_days": round(unpaid_days.get(sid, 0), 2),
+                "wfh_approved": wfh_approved.get(sid, 0),
+                "wfh_pending": wfh_pending.get(sid, 0),
+            }
+        )
+
+    if (format or "").lower() == "xlsx":
+        cols = [
+            ("staff_name", "Staff"),
+            ("working_days", "Working days"),
+            ("present_days", "Present days"),
+            ("absent_days", "Absent days"),
+            ("avg_worked_hours", "Avg worked hours"),
+            ("undertime_count", "Undertime"),
+            ("overtime_count", "Overtime"),
+            ("total_away_hours", "Away hours"),
+            ("leaves_approved_days", "Leaves approved (days)"),
+            ("leaves_pending_days", "Leaves pending (days)"),
+            ("unpaid_days", "Unpaid days"),
+            ("wfh_approved", "WFH approved"),
+            ("wfh_pending", "WFH pending"),
+        ]
+        return excel_response(
+            out,
+            cols,
+            filename=report_filename("summary", from_date, to_date),
+        )
+    return out
+
+
+@router.get("/reports/details", dependencies=[_attendance_user])
+async def report_details(
+    from_date: DateOnly = Query(..., alias="from"),
+    to_date: DateOnly = Query(..., alias="to"),
+    staff_id: Optional[str] = Query(default=None),
+    punctuality: Optional[str] = Query(default=None),
+    format: Optional[str] = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+):
+    if to_date < from_date:
+        raise HTTPException(status_code=400, detail="'to' must be on or after 'from'")
+    punct_filter = None
+    if punctuality:
+        key = punctuality.strip().upper()
+        if key not in {"ON_TIME", "UNDERTIME", "OVERTIME"}:
+            raise HTTPException(
+                status_code=400,
+                detail="punctuality must be ON_TIME, UNDERTIME, or OVERTIME",
+            )
+        punct_filter = key
+
+    staff_ids, names = await _report_scope_staff_ids(session, current_user, staff_id)
+    policy = await _get_policy(session)
+    days = await _finalize_days_in_range(session, staff_ids, from_date, to_date, policy)
+
+    # Session counts
+    sess_counts: Dict[str, int] = {}
+    if days:
+        day_ids = [d.id for d in days]
+        sc = await session.execute(
+            select(
+                AttendanceSession.attendance_day_id,
+                func.count(AttendanceSession.id),
+            )
+            .where(AttendanceSession.attendance_day_id.in_(day_ids))
+            .group_by(AttendanceSession.attendance_day_id)
+        )
+        sess_counts = {row[0]: int(row[1]) for row in sc.all()}
+
+    out = []
+    for d in sorted(days, key=lambda x: (names.get(x.staff_id) or "", x.work_date)):
+        pv = _punct_val(d.punctuality)
+        if punct_filter and pv != punct_filter:
+            continue
+        status = d.status.value if hasattr(d.status, "value") else str(d.status)
+        out.append(
+            {
+                "staff_id": d.staff_id,
+                "staff_name": names.get(d.staff_id),
+                "date": d.work_date,
+                "status": status,
+                "first_check_in_at": d.first_check_in_at,
+                "last_check_out_at": d.last_check_out_at,
+                "worked_minutes": d.worked_minutes,
+                "away_minutes": d.away_minutes,
+                "session_count": sess_counts.get(d.id, 0),
+                "punctuality": pv,
+            }
+        )
+
+    if (format or "").lower() == "xlsx":
+        cols = [
+            ("staff_name", "Staff"),
+            ("date", "Date"),
+            ("status", "Status"),
+            ("first_check_in_at", "First in"),
+            ("last_check_out_at", "Last out"),
+            ("worked_minutes", "Worked (min)"),
+            ("away_minutes", "Away (min)"),
+            ("session_count", "Sessions"),
+            ("punctuality", "Punctuality"),
+        ]
+        return excel_response(
+            out,
+            cols,
+            filename=report_filename("details", from_date, to_date),
+            date_cols=["date"],
+            datetime_cols=["first_check_in_at", "last_check_out_at"],
+        )
+    # JSON: serialize dates
+    json_out = []
+    for row in out:
+        item = dict(row)
+        item["date"] = row["date"].isoformat() if row["date"] else None
+        item["first_check_in_at"] = (
+            row["first_check_in_at"].isoformat() if row["first_check_in_at"] else None
+        )
+        item["last_check_out_at"] = (
+            row["last_check_out_at"].isoformat() if row["last_check_out_at"] else None
+        )
+        json_out.append(item)
+    return json_out
+
+
+@router.get("/reports/leaves", dependencies=[_attendance_user])
+async def report_leaves(
+    from_date: DateOnly = Query(..., alias="from"),
+    to_date: DateOnly = Query(..., alias="to"),
+    staff_id: Optional[str] = Query(default=None),
+    format: Optional[str] = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+):
+    if to_date < from_date:
+        raise HTTPException(status_code=400, detail="'to' must be on or after 'from'")
+    staff_ids, names = await _report_scope_staff_ids(session, current_user, staff_id)
+    if not staff_ids:
+        return [] if (format or "").lower() != "xlsx" else excel_response(
+            [],
+            [("staff_name", "Staff")],
+            filename=report_filename("leaves", from_date, to_date),
+        )
+
+    result = await session.execute(
+        select(LeaveRequest)
+        .where(
+            LeaveRequest.staff_id.in_(staff_ids),
+            LeaveRequest.start_date <= to_date,
+            LeaveRequest.end_date >= from_date,
+        )
+        .order_by(LeaveRequest.start_date.desc())
+    )
+    rows = list(result.scalars().all())
+    type_ids = {r.leave_type_id for r in rows}
+    type_names: Dict[str, str] = {}
+    if type_ids:
+        tr = await session.execute(select(LeaveType).where(LeaveType.id.in_(list(type_ids))))
+        type_names = {t.id: t.name for t in tr.scalars().all()}
+    decider_ids = {r.decided_by for r in rows if r.decided_by}
+    user_names = await _user_display_names(session, decider_ids)
+
+    out = []
+    for r in rows:
+        st = r.status.value if hasattr(r.status, "value") else str(r.status)
+        out.append(
+            {
+                "staff_id": r.staff_id,
+                "staff_name": names.get(r.staff_id),
+                "leave_type": type_names.get(r.leave_type_id),
+                "start_date": r.start_date,
+                "end_date": r.end_date,
+                "days": float(r.days) if r.days is not None else None,
+                "status": st,
+                "decided_by": r.decided_by,
+                "decided_by_name": user_names.get(r.decided_by) if r.decided_by else None,
+                "decision_comment": r.decision_comment,
+                "reason": r.reason,
+            }
+        )
+
+    if (format or "").lower() == "xlsx":
+        cols = [
+            ("staff_name", "Staff"),
+            ("leave_type", "Type"),
+            ("start_date", "Start"),
+            ("end_date", "End"),
+            ("days", "Days"),
+            ("status", "Status"),
+            ("decided_by_name", "Decided by"),
+            ("decision_comment", "Comment"),
+            ("reason", "Reason"),
+        ]
+        return excel_response(
+            out,
+            cols,
+            filename=report_filename("leaves", from_date, to_date),
+            date_cols=["start_date", "end_date"],
+        )
+    return [
+        {
+            **row,
+            "start_date": row["start_date"].isoformat(),
+            "end_date": row["end_date"].isoformat(),
+        }
+        for row in out
+    ]
+
+
+@router.get("/reports/wfh", dependencies=[_attendance_user])
+async def report_wfh(
+    from_date: DateOnly = Query(..., alias="from"),
+    to_date: DateOnly = Query(..., alias="to"),
+    staff_id: Optional[str] = Query(default=None),
+    format: Optional[str] = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+):
+    if to_date < from_date:
+        raise HTTPException(status_code=400, detail="'to' must be on or after 'from'")
+    staff_ids, names = await _report_scope_staff_ids(session, current_user, staff_id)
+    if not staff_ids:
+        empty = []
+        if (format or "").lower() == "xlsx":
+            return excel_response(
+                empty,
+                [("staff_name", "Staff")],
+                filename=report_filename("wfh", from_date, to_date),
+            )
+        return empty
+
+    result = await session.execute(
+        select(WfhRequest)
+        .where(
+            WfhRequest.staff_id.in_(staff_ids),
+            WfhRequest.work_date >= from_date,
+            WfhRequest.work_date <= to_date,
+        )
+        .order_by(WfhRequest.work_date.desc())
+    )
+    rows = list(result.scalars().all())
+    decider_ids = {r.decided_by for r in rows if r.decided_by}
+    user_names = await _user_display_names(session, decider_ids)
+
+    out = []
+    for r in rows:
+        st = r.status.value if hasattr(r.status, "value") else str(r.status)
+        out.append(
+            {
+                "staff_id": r.staff_id,
+                "staff_name": names.get(r.staff_id),
+                "date": r.work_date,
+                "status": st,
+                "decided_by": r.decided_by,
+                "decided_by_name": user_names.get(r.decided_by) if r.decided_by else None,
+                "decision_comment": r.decision_comment,
+                "reason": r.reason,
+            }
+        )
+
+    if (format or "").lower() == "xlsx":
+        cols = [
+            ("staff_name", "Staff"),
+            ("date", "Date"),
+            ("status", "Status"),
+            ("decided_by_name", "Decided by"),
+            ("decision_comment", "Comment"),
+            ("reason", "Reason"),
+        ]
+        return excel_response(
+            out,
+            cols,
+            filename=report_filename("wfh", from_date, to_date),
+            date_cols=["date"],
+        )
+    return [
+        {**row, "date": row["date"].isoformat()}
+        for row in out
+    ]
+
+
+@router.get("/reports/leave-quota", dependencies=[_attendance_user])
+async def report_leave_quota(
+    year: Optional[int] = Query(default=None),
+    staff_id: Optional[str] = Query(default=None),
+    format: Optional[str] = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+    current_user=Depends(get_current_user),
+):
+    yr = year if year is not None else today_ist().year
+    staff_ids, names = await _report_scope_staff_ids(session, current_user, staff_id)
+    policy = await _get_policy(session)
+    year_start = DateOnly(yr, 1, 1)
+    year_end = DateOnly(yr, 12, 31)
+
+    out = []
+    for sid in staff_ids:
+        bal_res = await session.execute(
+            select(LeaveBalance).where(
+                LeaveBalance.staff_id == sid, LeaveBalance.year == yr
+            )
+        )
+        bal = bal_res.scalar_one_or_none()
+        pending_q = await session.execute(
+            select(func.coalesce(func.sum(LeaveRequest.days), 0))
+            .select_from(LeaveRequest)
+            .join(LeaveType, LeaveType.id == LeaveRequest.leave_type_id)
+            .where(
+                LeaveRequest.staff_id == sid,
+                LeaveRequest.status == RequestStatus.PENDING,
+                LeaveType.counts_against_quota.is_(True),
+                LeaveRequest.start_date <= year_end,
+                LeaveRequest.end_date >= year_start,
+            )
+        )
+        pending = float(pending_q.scalar() or 0)
+        # Read-only: do not create LeaveBalance rows from reports.
+        quota = float(bal.entitled) if bal else float(policy.annual_leave_quota or 0)
+        used = float(bal.used) if bal else 0.0
+        unpaid = float(getattr(bal, "unpaid", 0.0) or 0.0) if bal else 0.0
+        earned = 0.0
+        left = compute_leave_left(quota, earned, used)
+        out.append(
+            {
+                "staff_id": sid,
+                "staff_name": names.get(sid),
+                "year": yr,
+                "quota": quota,
+                "used": used,
+                "pending": pending,
+                "left": left,
+                "unpaid": unpaid,
+                "earned": earned,
+            }
+        )
+
+    if (format or "").lower() == "xlsx":
+        cols = [
+            ("staff_name", "Staff"),
+            ("year", "Year"),
+            ("quota", "Quota"),
+            ("used", "Used"),
+            ("pending", "Pending"),
+            ("left", "Left"),
+            ("unpaid", "Unpaid"),
+            ("earned", "Earned"),
+        ]
+        return excel_response(
+            out,
+            cols,
+            filename=f"attendance_leave_quota_{yr}.xlsx",
+        )
+    return out

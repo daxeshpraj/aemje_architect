@@ -14,6 +14,7 @@ BACKEND = Path(__file__).resolve().parents[1] / "backend"
 sys.path.insert(0, str(BACKEND))
 
 from attendance.models import PunctualityStatus  # noqa: E402
+from attendance.report_util import working_days_fraction  # noqa: E402
 from attendance.service import (  # noqa: E402
     apply_leave_days_to_balance,
     compute_leave_left,
@@ -107,6 +108,22 @@ def test_punctuality_weekday_within_grace():
     assert compute_punctuality(480, 8, 30) == PunctualityStatus.ON_TIME
     assert compute_punctuality(449, 8, 30) == PunctualityStatus.UNDERTIME
     assert compute_punctuality(511, 8, 30) == PunctualityStatus.OVERTIME
+
+
+def test_working_days_mon_sat_half_saturday():
+    policy = SimpleNamespace(
+        day_hours={
+            "MON": 8,
+            "TUE": 8,
+            "WED": 8,
+            "THU": 8,
+            "FRI": 8,
+            "SAT": 4,
+            "SUN": 0,
+        },
+        saturday_off_weeks=[],
+    )
+    assert working_days_fraction(policy, date(2026, 12, 7), date(2026, 12, 12), set()) == 5.5
 
 
 def test_two_sessions_sum_and_away():

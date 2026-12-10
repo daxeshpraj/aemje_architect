@@ -20,6 +20,7 @@ mypy
 python-jose
 requests
 pandas
+openpyxl
 numpy
 python-multipart
 jq
