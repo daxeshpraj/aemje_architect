@@ -17,11 +17,28 @@ const formatDate = (dateStr) => {
   const year = date.getFullYear();
   const hours = String(date.getHours()).padStart(2, '0');
   const minutes = String(date.getMinutes()).padStart(2, '0');
-  // Keep midnight as date-only for older date-only records; show time otherwise
-  if (date.getHours() === 0 && date.getMinutes() === 0 && date.getSeconds() === 0) {
-    return `${day}/${month}/${year}`;
-  }
   return `${day}/${month}/${year} ${hours}:${minutes}`;
+};
+
+/** Loose Agency Expenses: date-only rows (midnight) hide the bogus "12:00 am". */
+export const formatLooseExpenseDate = (dateStr) => {
+  if (!dateStr) return "-";
+  const date = new Date(dateStr);
+  if (isNaN(date.getTime())) return "-";
+  const dateOpts = { day: "2-digit", month: "2-digit", year: "numeric" };
+  if (
+    date.getHours() === 0 &&
+    date.getMinutes() === 0 &&
+    date.getSeconds() === 0
+  ) {
+    return date.toLocaleDateString("en-IN", dateOpts);
+  }
+  return date.toLocaleString("en-IN", {
+    ...dateOpts,
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true,
+  });
 };
 
 
@@ -196,7 +213,7 @@ export const generateProjectProfitabilityPDF = (project, analytics, vendorPaymen
       head: [["Sr.No", "Date", "Vendor / Particulars", "Category", "Mode", "Amount"]],
       body: analytics.loose_expenses.map((e, index) => [
         index + 1,
-        formatDate(e.date),
+        formatLooseExpenseDate(e.date),
         e.vendor_name,
         e.category,
         e.payment_mode,
@@ -452,7 +469,7 @@ export const generateLooseExpensesReportPDF = (expenses, totalAmount, filters, p
     head: [["Sr.No", "Date", "Vendor / Particulars", "Category", "Mode", "Project", "Amount"]],
     body: expenses.map((e, index) => [
       index + 1,
-      formatDate(e.date),
+      formatLooseExpenseDate(e.date),
       e.vendor_name,
       e.category,
       e.payment_mode,
@@ -791,7 +808,9 @@ export const generateProjectLedgerPDF = (project, ledgerData, filteredLedger) =>
     head: [["Sr.No", "Date", "Particulars", "Category", "Inflow (+)", "Outflow (-)", "Balance"]],
     body: filteredLedger.map((item, index) => [
       index + 1,
-      formatDate(item.date),
+      item.source_type === "loose_expense"
+        ? formatLooseExpenseDate(item.date)
+        : formatDate(item.date),
       item.particulars,
       item.category,
       item.type === "Inflow" ? formatCurrency(item.amount) : "-",

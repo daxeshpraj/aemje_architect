@@ -6,7 +6,11 @@ import {
   Download, FileText, FileSpreadsheet, Plus, 
   TrendingUp, TrendingDown, Wallet, Pencil, Trash2, X, RefreshCcw
 } from 'lucide-react';
-import { generateProjectLedgerPDF, generateAdditionalWorkPDF } from '../utils/pdfGenerator';
+import {
+  formatLooseExpenseDate,
+  generateProjectLedgerPDF,
+  generateAdditionalWorkPDF,
+} from '../utils/pdfGenerator';
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
@@ -99,6 +103,11 @@ const ProjectLedger = ({ project, onBack, onUpdate }) => {
     });
   };
 
+  const formatLedgerDate = (item) =>
+    item?.source_type === "loose_expense"
+      ? formatLooseExpenseDate(item.date)
+      : formatDate(item.date);
+
   // Filtering Logic
   const filteredLedger = ledgerData.ledger.filter(item => {
     const matchesSearch = item.particulars.toLowerCase().includes(searchTerm.toLowerCase()) ||
@@ -162,7 +171,7 @@ const ProjectLedger = ({ project, onBack, onUpdate }) => {
 
     const headers = ["Date", "Particulars", "Category", "Type", "Amount", "Reference", "Running Balance"];
     const rows = filteredLedger.map(item => [
-      `"${formatDate(item.date)}"`,
+      `"${formatLedgerDate(item)}"`,
       `"${(item.particulars || '').replace(/"/g, '""')}"`,
       `"${(item.category || '').replace(/"/g, '""')}"`,
       `"${(item.type || '').replace(/"/g, '""')}"`,
@@ -519,7 +528,7 @@ const ProjectLedger = ({ project, onBack, onUpdate }) => {
                     />
                   </td>
                   <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-600 dark:text-gray-400">
-                    {formatDate(item.date)}
+                    {formatLedgerDate(item)}
                   </td>
                   <td className="px-6 py-4">
                     <div className="text-sm font-medium text-gray-900 dark:text-white">{item.particulars}</div>

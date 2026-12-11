@@ -6,7 +6,10 @@ import {
   Calendar, X, Briefcase, Edit2, Trash2 
 } from "lucide-react";
 import LooseExpenseModal from "./LooseExpenseModal";
-import { generateLooseExpensesReportPDF } from "../utils/pdfGenerator";
+import {
+  formatLooseExpenseDate,
+  generateLooseExpensesReportPDF,
+} from "../utils/pdfGenerator";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
@@ -79,19 +82,6 @@ const LooseExpenses = ({ onUpdate, onBack, canGoBack, openTarget, onOpenTargetCo
   };
 
   const formatCurrency = (amount) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 }).format(amount);
-  const formatDate = (dateStr) => {
-    if (!dateStr) return "-";
-    const date = new Date(dateStr);
-    if (isNaN(date.getTime())) return "-";
-    return date.toLocaleString("en-IN", {
-      day: "2-digit",
-      month: "2-digit",
-      year: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: true,
-    });
-  };
 
   const categories = ["Material", "Labor", "Transportation", "Consultation", "Extra Work"];
 
@@ -260,7 +250,7 @@ const LooseExpenses = ({ onUpdate, onBack, canGoBack, openTarget, onOpenTargetCo
                   const project = projects.find(p => p.id === expense.project_id);
                   return (
                     <tr key={expense.id} className="hover:bg-gray-50 dark:hover:bg-gray-800/50">
-                      <td className="px-6 py-4 text-sm text-gray-500 dark:text-gray-400">{formatDate(expense.date)}</td>
+                      <td className="px-6 py-4 text-sm text-gray-500 dark:text-gray-400">{formatLooseExpenseDate(expense.date)}</td>
                       <td className="px-6 py-4 text-sm">
                         <div className="font-medium text-gray-900 dark:text-white">{expense.vendor_name}</div>
                         {expense.description && <div className="text-xs text-gray-500 dark:text-gray-400">{expense.description}</div>}
