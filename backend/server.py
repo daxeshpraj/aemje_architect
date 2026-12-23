@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, UploadFile, File, Query
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, UploadFile, File, Query, Request
 import shutil
 
 from fastapi.responses import JSONResponse, FileResponse
@@ -21,7 +21,7 @@ from enum import Enum
 from sqlmodel import SQLModel, Field, Session, create_engine, select, Relationship
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy import CheckConstraint, DateTime, text, extract, or_, cast, String
+from sqlalchemy import CheckConstraint, DateTime, text, extract, or_, cast, String, delete as sql_delete
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 
@@ -40,7 +40,19 @@ from core.deps import (  # noqa: E402
     require_module,
     user_has_module,
 )
-from core.hidden import can_manage_hidden  # noqa: E402
+from core.hidden import (  # noqa: E402
+    HiddenCtx,
+    can_manage_hidden,
+    ensure_project_visible,
+    ensure_scope_visible,
+    ensure_upload_visible,
+    get_hidden_ctx,
+    get_visible_row,
+    hidden_ctx_for,
+    strip_hidden_fields,
+    visible_link_clause,
+    visible_project_clause,
+)
 from attendance.router import router as attendance_router  # noqa: E402
 from attendance import models as attendance_models  # noqa: E402,F401
 from tasks.router import router as tasks_router  # noqa: E402
@@ -986,7 +998,7 @@ def create_access_token(data: dict):
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     return encoded_jwt
 
-async def get_project_with_shares(project: Project, session: AsyncSession):
+async def get_project_with_shares(project: Project, session: AsyncSession, ctx: HiddenCtx):
     # Get Shares
     share_stmt = select(PartnerShare).where(PartnerShare.project_id == project.id)
     share_res = await session.execute(share_stmt)
@@ -1018,11 +1030,15 @@ async def get_project_with_shares(project: Project, session: AsyncSession):
     # Only + / - scope amounts change the contract. Plain numbers are notes.
     base = float(project.contract_amount or 0)
     project_dict["contract_amount"] = base + total_additional - total_discount + scope_adjustment
-    return project_dict
+    return strip_hidden_fields(project_dict, ctx)
+
+def _refuse_if_hidden(project: Optional[Project]) -> None:
+    if project is not None and project.is_hidden:
+        raise HTTPException(status_code=400, detail="Unhide the project first")
 
 # Project Routes
 @api_router.post("/projects", dependencies=[Depends(require_module("projects"))])
-async def create_project(input: ProjectCreate, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+async def create_project(input: ProjectCreate, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
     project_data = input.model_dump(exclude={"partner_shares", "scopes"})
     
     project_data["start_date"] = normalize_dt(project_data.get("start_date"))
@@ -1045,28 +1061,23 @@ async def create_project(input: ProjectCreate, session: AsyncSession = Depends(g
         
     await session.commit()
     await session.refresh(project_obj)
-    return await get_project_with_shares(project_obj, session)
+    return await get_project_with_shares(project_obj, session, ctx)
 
 @api_router.get("/projects", dependencies=[Depends(require_any_module("projects", "vendor-payments", "customer-payments", "vendors-menu", "staff-menu", "partner-menu", "reports"))])
-async def get_projects(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(Project).order_by(Project.created_at.desc())
+async def get_projects(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    statement = select(Project).where(visible_project_clause(ctx)).order_by(Project.created_at.desc())
     result = await session.execute(statement)
     projects = result.scalars().all()
-    return [await get_project_with_shares(p, session) for p in projects]
+    return [await get_project_with_shares(p, session, ctx) for p in projects]
 
 @api_router.get("/projects/{project_id}", dependencies=[Depends(require_module("projects"))])
-async def get_project(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(Project).where(Project.id == project_id)
-    result = await session.execute(statement)
-    project = result.scalar_one_or_none()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
-    return await get_project_with_shares(project, session)
+async def get_project(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    project = await ensure_project_visible(session, project_id, ctx)
+    return await get_project_with_shares(project, session, ctx)
 
 @api_router.put("/projects/{project_id}", dependencies=[Depends(require_module("projects"))])
-async def update_project(project_id: str, input: ProjectUpdate, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    project = await session.get(Project, project_id)
-    if not project: raise HTTPException(status_code=404, detail="Project not found")
+async def update_project(project_id: str, input: ProjectUpdate, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    project = await ensure_project_visible(session, project_id, ctx)
     
     update_data = input.model_dump(exclude_unset=True, exclude={"partner_shares", "scopes"})
     for key, value in update_data.items():
@@ -1090,12 +1101,16 @@ async def update_project(project_id: str, input: ProjectUpdate, session: AsyncSe
             
     await session.commit()
     await session.refresh(project)
-    return await get_project_with_shares(project, session)
+    return await get_project_with_shares(project, session, ctx)
 
 @api_router.post("/projects/bulk-delete", dependencies=[Depends(require_module("projects"))])
-async def bulk_delete_projects(input: dict, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+async def bulk_delete_projects(input: dict, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
     ids = input.get("ids", [])
     if not ids: return {"message": "No IDs"}
+    # Validate every id before deleting anything.
+    for pid in ids:
+        _refuse_if_hidden(await ensure_project_visible(session, pid, ctx))
+    await session.execute(sql_delete(ProjectHideLog).where(ProjectHideLog.project_id.in_(ids)))
     for pid in ids:
         await session.execute(text(f"DELETE FROM partnershare WHERE project_id = '{pid}'"))
         await session.execute(text(f"DELETE FROM customerpayment WHERE project_id = '{pid}'"))
@@ -1108,14 +1123,13 @@ async def bulk_delete_projects(input: dict, session: AsyncSession = Depends(get_
     return {"message": f"Deleted {len(ids)} projects"}
 
 @api_router.delete("/projects/{project_id}", dependencies=[Depends(require_module("projects"))])
-async def delete_project(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(Project).where(Project.id == project_id)
-    result = await session.execute(statement)
-    project = result.scalar_one_or_none()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
+async def delete_project(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    project = await ensure_project_visible(session, project_id, ctx)
     
+    _refuse_if_hidden(project)
+
     # Cascade Delete related records
+    await session.execute(sql_delete(ProjectHideLog).where(ProjectHideLog.project_id == project_id))
     await session.execute(text(f"DELETE FROM partnershare WHERE project_id = '{project_id}'"))
     await session.execute(text(f"DELETE FROM projectscope WHERE project_id = '{project_id}'"))
     await session.execute(text(f"DELETE FROM customerpayment WHERE project_id = '{project_id}'"))
@@ -1133,30 +1147,28 @@ async def delete_project(project_id: str, session: AsyncSession = Depends(get_se
 
 # Project Additional Work Routes
 @api_router.post("/additional-work", dependencies=[Depends(require_module("projects"))])
-async def create_additional_work(input: ProjectAdditionalWork, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+async def create_additional_work(input: ProjectAdditionalWork, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
     input.date = normalize_dt(input.date)
+    await ensure_project_visible(session, input.project_id, ctx)
     session.add(input)
     await session.commit()
     await session.refresh(input)
     return input
 
 @api_router.get("/additional-work", dependencies=[Depends(require_module("projects"))])
-async def get_additional_works(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(ProjectAdditionalWork).order_by(ProjectAdditionalWork.date.desc())
+async def get_additional_works(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    statement = select(ProjectAdditionalWork).where(visible_link_clause(ProjectAdditionalWork.project_id, ctx)).order_by(ProjectAdditionalWork.date.desc())
     if project_id:
         statement = statement.where(ProjectAdditionalWork.project_id == project_id)
     result = await session.execute(statement)
     return result.scalars().all()
 
 @api_router.put("/additional-work/{work_id}", dependencies=[Depends(require_module("projects"))])
-async def update_additional_work(work_id: str, input: ProjectAdditionalWork, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(ProjectAdditionalWork).where(ProjectAdditionalWork.id == work_id)
-    result = await session.execute(statement)
-    work = result.scalar_one_or_none()
-    if not work:
-        raise HTTPException(status_code=404, detail="Additional work item not found")
+async def update_additional_work(work_id: str, input: ProjectAdditionalWork, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    work = await get_visible_row(session, ProjectAdditionalWork, work_id, ctx, "Additional work item not found")
     
     update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    await ensure_project_visible(session, update_data.get("project_id"), ctx)
     for key, value in update_data.items():
         if key == "date":
             value = normalize_dt(value)
@@ -1167,42 +1179,36 @@ async def update_additional_work(work_id: str, input: ProjectAdditionalWork, ses
     return work
 
 @api_router.delete("/additional-work/{work_id}", dependencies=[Depends(require_module("projects"))])
-async def delete_additional_work(work_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(ProjectAdditionalWork).where(ProjectAdditionalWork.id == work_id)
-    result = await session.execute(statement)
-    work = result.scalar_one_or_none()
-    if not work:
-        raise HTTPException(status_code=404, detail="Additional work item not found")
+async def delete_additional_work(work_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    work = await get_visible_row(session, ProjectAdditionalWork, work_id, ctx, "Additional work item not found")
     await session.delete(work)
     await session.commit()
     return {"message": "Additional work item deleted successfully"}
 
 # Project Discount Routes
 @api_router.post("/discounts", dependencies=[Depends(require_module("projects"))])
-async def create_discount(input: ProjectDiscount, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+async def create_discount(input: ProjectDiscount, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
     input.date = normalize_dt(input.date)
+    await ensure_project_visible(session, input.project_id, ctx)
     session.add(input)
     await session.commit()
     await session.refresh(input)
     return input
 
 @api_router.get("/discounts", dependencies=[Depends(require_module("projects"))])
-async def get_discounts(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(ProjectDiscount).order_by(ProjectDiscount.date.desc())
+async def get_discounts(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    statement = select(ProjectDiscount).where(visible_link_clause(ProjectDiscount.project_id, ctx)).order_by(ProjectDiscount.date.desc())
     if project_id:
         statement = statement.where(ProjectDiscount.project_id == project_id)
     result = await session.execute(statement)
     return result.scalars().all()
 
 @api_router.put("/discounts/{discount_id}", dependencies=[Depends(require_module("projects"))])
-async def update_discount(discount_id: str, input: ProjectDiscount, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(ProjectDiscount).where(ProjectDiscount.id == discount_id)
-    result = await session.execute(statement)
-    discount = result.scalar_one_or_none()
-    if not discount:
-        raise HTTPException(status_code=404, detail="Discount item not found")
+async def update_discount(discount_id: str, input: ProjectDiscount, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    discount = await get_visible_row(session, ProjectDiscount, discount_id, ctx, "Discount item not found")
     
     update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    await ensure_project_visible(session, update_data.get("project_id"), ctx)
     for key, value in update_data.items():
         if key == "date":
             value = normalize_dt(value)
@@ -1213,12 +1219,8 @@ async def update_discount(discount_id: str, input: ProjectDiscount, session: Asy
     return discount
 
 @api_router.delete("/discounts/{discount_id}", dependencies=[Depends(require_module("projects"))])
-async def delete_discount(discount_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(ProjectDiscount).where(ProjectDiscount.id == discount_id)
-    result = await session.execute(statement)
-    discount = result.scalar_one_or_none()
-    if not discount:
-        raise HTTPException(status_code=404, detail="Discount item not found")
+async def delete_discount(discount_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    discount = await get_visible_row(session, ProjectDiscount, discount_id, ctx, "Discount item not found")
     await session.delete(discount)
     await session.commit()
     return {"message": "Discount item deleted successfully"}
@@ -1266,7 +1268,7 @@ async def update_vendor(vendor_id: str, input: Vendor, session: AsyncSession = D
 async def bulk_delete_vendors(input: dict, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
     ids = input.get("ids", [])
     if not ids: return {"message": "No IDs"}
-    await session.execute(text(f"DELETE FROM vendor WHERE id IN ({','.join([f"'{i}'" for i in ids])})"))
+    await session.execute(sql_delete(Vendor).where(Vendor.id.in_(ids)))
     await session.commit()
     return {"message": f"Deleted {len(ids)} vendors"}
 
@@ -1283,30 +1285,28 @@ async def delete_vendor(vendor_id: str, session: AsyncSession = Depends(get_sess
 
 # Vendor Payments
 @api_router.post("/vendor-payments", dependencies=[Depends(require_module("vendor-payments"))])
-async def create_vendor_payment(input: VendorPayment, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+async def create_vendor_payment(input: VendorPayment, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
     input.payment_date = normalize_dt(input.payment_date)
+    await ensure_project_visible(session, input.project_id, ctx)
     session.add(input)
     await session.commit()
     await session.refresh(input)
     return input
 
 @api_router.get("/vendor-payments", dependencies=[Depends(require_any_module("vendor-payments", "reports"))])
-async def get_vendor_payments(project_id: Optional[str] = None, vendor_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(VendorPayment).order_by(VendorPayment.payment_date.desc())
+async def get_vendor_payments(project_id: Optional[str] = None, vendor_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    statement = select(VendorPayment).where(visible_link_clause(VendorPayment.project_id, ctx)).order_by(VendorPayment.payment_date.desc())
     if project_id: statement = statement.where(VendorPayment.project_id == project_id)
     if vendor_id: statement = statement.where(VendorPayment.vendor_id == vendor_id)
     result = await session.execute(statement)
     return result.scalars().all()
 
 @api_router.put("/vendor-payments/{payment_id}", dependencies=[Depends(require_module("vendor-payments"))])
-async def update_vendor_payment(payment_id: str, input: VendorPayment, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(VendorPayment).where(VendorPayment.id == payment_id)
-    result = await session.execute(statement)
-    payment = result.scalar_one_or_none()
-    if not payment:
-        raise HTTPException(status_code=404, detail="Payment not found")
+async def update_vendor_payment(payment_id: str, input: VendorPayment, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    payment = await get_visible_row(session, VendorPayment, payment_id, ctx, "Payment not found")
     
     update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    await ensure_project_visible(session, update_data.get("project_id"), ctx)
     for key, value in update_data.items():
         if key == "payment_date":
             value = normalize_dt(value)
@@ -1317,41 +1317,37 @@ async def update_vendor_payment(payment_id: str, input: VendorPayment, session: 
     return payment
 
 @api_router.delete("/vendor-payments/{payment_id}", dependencies=[Depends(require_module("vendor-payments"))])
-async def delete_vendor_payment(payment_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(VendorPayment).where(VendorPayment.id == payment_id)
-    result = await session.execute(statement)
-    payment = result.scalar_one_or_none()
-    if not payment:
-        raise HTTPException(status_code=404, detail="Payment not found")
+async def delete_vendor_payment(payment_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    payment = await get_visible_row(session, VendorPayment, payment_id, ctx, "Payment not found")
     await session.delete(payment)
     await session.commit()
     return {"message": "Payment deleted successfully"}
 
 # Customer Payments
 @api_router.post("/customer-payments", dependencies=[Depends(require_module("customer-payments"))])
-async def create_customer_payment(input: CustomerPayment, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+async def create_customer_payment(input: CustomerPayment, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
     input.payment_date = normalize_dt(input.payment_date)
+    await ensure_project_visible(session, input.project_id, ctx)
+    await ensure_scope_visible(session, input.scope_id, ctx)
     session.add(input)
     await session.commit()
     await session.refresh(input)
     return input
 
 @api_router.get("/customer-payments", dependencies=[Depends(require_any_module("customer-payments", "projects", "reports"))])
-async def get_customer_payments(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(CustomerPayment).order_by(CustomerPayment.payment_date.desc())
+async def get_customer_payments(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    statement = select(CustomerPayment).where(visible_link_clause(CustomerPayment.project_id, ctx)).order_by(CustomerPayment.payment_date.desc())
     if project_id: statement = statement.where(CustomerPayment.project_id == project_id)
     result = await session.execute(statement)
     return result.scalars().all()
 
 @api_router.put("/customer-payments/{payment_id}", dependencies=[Depends(require_module("customer-payments"))])
-async def update_customer_payment(payment_id: str, input: CustomerPayment, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(CustomerPayment).where(CustomerPayment.id == payment_id)
-    result = await session.execute(statement)
-    payment = result.scalar_one_or_none()
-    if not payment:
-        raise HTTPException(status_code=404, detail="Payment not found")
+async def update_customer_payment(payment_id: str, input: CustomerPayment, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    payment = await get_visible_row(session, CustomerPayment, payment_id, ctx, "Payment not found")
     
     update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    await ensure_project_visible(session, update_data.get("project_id"), ctx)
+    await ensure_scope_visible(session, update_data.get("scope_id"), ctx)
     for key, value in update_data.items():
         if key == "payment_date":
             value = normalize_dt(value)
@@ -1362,12 +1358,8 @@ async def update_customer_payment(payment_id: str, input: CustomerPayment, sessi
     return payment
 
 @api_router.delete("/customer-payments/{payment_id}", dependencies=[Depends(require_module("customer-payments"))])
-async def delete_customer_payment(payment_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(CustomerPayment).where(CustomerPayment.id == payment_id)
-    result = await session.execute(statement)
-    payment = result.scalar_one_or_none()
-    if not payment:
-        raise HTTPException(status_code=404, detail="Payment not found")
+async def delete_customer_payment(payment_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    payment = await get_visible_row(session, CustomerPayment, payment_id, ctx, "Payment not found")
     await session.delete(payment)
     await session.commit()
     return {"message": "Payment deleted successfully"}
@@ -1428,32 +1420,30 @@ async def bulk_delete_general_expenses(expense_ids: List[str], session: AsyncSes
 
 # Procurement Feed (Loose Purchases)
 @api_router.post("/purchases", dependencies=[Depends(require_module("projects"))])
-async def create_purchase(input: LoosePurchase, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+async def create_purchase(input: LoosePurchase, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
     input.date = normalize_dt(input.date)
     if not input.added_by:
         input.added_by = current_user.username
+    await ensure_project_visible(session, input.project_id, ctx)
     session.add(input)
     await session.commit()
     await session.refresh(input)
     return input
 
 @api_router.get("/purchases", dependencies=[Depends(require_module("projects"))])
-async def get_purchases(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(LoosePurchase).order_by(LoosePurchase.date.desc())
+async def get_purchases(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    statement = select(LoosePurchase).where(visible_link_clause(LoosePurchase.project_id, ctx)).order_by(LoosePurchase.date.desc())
     if project_id:
         statement = statement.where(LoosePurchase.project_id == project_id)
     result = await session.execute(statement)
     return result.scalars().all()
 
 @api_router.put("/purchases/{purchase_id}", dependencies=[Depends(require_module("projects"))])
-async def update_purchase(purchase_id: str, input: LoosePurchase, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(LoosePurchase).where(LoosePurchase.id == purchase_id)
-    result = await session.execute(statement)
-    purchase = result.scalar_one_or_none()
-    if not purchase:
-        raise HTTPException(status_code=404, detail="Purchase not found")
+async def update_purchase(purchase_id: str, input: LoosePurchase, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    purchase = await get_visible_row(session, LoosePurchase, purchase_id, ctx, "Purchase not found")
     
     update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    await ensure_project_visible(session, update_data.get("project_id"), ctx)
     for key, value in update_data.items():
         if key == "date":
             value = normalize_dt(value)
@@ -1464,12 +1454,8 @@ async def update_purchase(purchase_id: str, input: LoosePurchase, session: Async
     return purchase
 
 @api_router.delete("/purchases/{purchase_id}", dependencies=[Depends(require_module("projects"))])
-async def delete_purchase(purchase_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(LoosePurchase).where(LoosePurchase.id == purchase_id)
-    result = await session.execute(statement)
-    purchase = result.scalar_one_or_none()
-    if not purchase:
-        raise HTTPException(status_code=404, detail="Purchase not found")
+async def delete_purchase(purchase_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    purchase = await get_visible_row(session, LoosePurchase, purchase_id, ctx, "Purchase not found")
     await session.delete(purchase)
     await session.commit()
     return {"message": "Purchase deleted successfully"}
@@ -1524,6 +1510,7 @@ async def upload_file(
 @api_router.get("/uploads/{file_path:path}")
 async def get_uploaded_file(
     file_path: str,
+    request: Request,
     token: Optional[str] = Query(None),
     bearer: Optional[str] = Depends(oauth2_scheme),
     session: AsyncSession = Depends(get_session),
@@ -1540,38 +1527,37 @@ async def get_uploaded_file(
         user = await resolve_user_from_token(auth_token, session)
         if is_selfie and user.role != Role.ADMIN:
             raise HTTPException(status_code=403, detail="Not enough permissions")
+        await ensure_upload_visible(session, relative, hidden_ctx_for(request, user))
 
     media_type = UPLOAD_MEDIA_TYPES.get(safe_path.suffix.lower(), "application/octet-stream")
     return FileResponse(safe_path, media_type=media_type, filename=safe_path.name)
 
 # Loose Expenses (Misc Project Expenses)
 @api_router.post("/loose-expenses", dependencies=[Depends(require_module("vendors-menu"))])
-async def create_loose_expense(input: LooseExpense, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+async def create_loose_expense(input: LooseExpense, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
     input.date = normalize_dt(input.date)
     if not input.added_by:
         input.added_by = current_user.full_name or current_user.username
+    await ensure_project_visible(session, input.project_id, ctx)
     session.add(input)
     await session.commit()
     await session.refresh(input)
     return input
 
 @api_router.get("/loose-expenses", dependencies=[Depends(require_module("vendors-menu"))])
-async def get_loose_expenses(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(LooseExpense).order_by(LooseExpense.date.desc())
+async def get_loose_expenses(project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    statement = select(LooseExpense).where(visible_link_clause(LooseExpense.project_id, ctx)).order_by(LooseExpense.date.desc())
     if project_id:
         statement = statement.where(LooseExpense.project_id == project_id)
     result = await session.execute(statement)
     return result.scalars().all()
 
 @api_router.put("/loose-expenses/{expense_id}", dependencies=[Depends(require_module("vendors-menu"))])
-async def update_loose_expense(expense_id: str, input: LooseExpense, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(LooseExpense).where(LooseExpense.id == expense_id)
-    result = await session.execute(statement)
-    expense = result.scalar_one_or_none()
-    if not expense:
-        raise HTTPException(status_code=404, detail="Expense not found")
+async def update_loose_expense(expense_id: str, input: LooseExpense, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    expense = await get_visible_row(session, LooseExpense, expense_id, ctx, "Expense not found")
     
     update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    await ensure_project_visible(session, update_data.get("project_id"), ctx)
     for key, value in update_data.items():
         if key == "date":
             value = normalize_dt(value)
@@ -1582,12 +1568,8 @@ async def update_loose_expense(expense_id: str, input: LooseExpense, session: As
     return expense
 
 @api_router.delete("/loose-expenses/{expense_id}", dependencies=[Depends(require_module("vendors-menu"))])
-async def delete_loose_expense(expense_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(LooseExpense).where(LooseExpense.id == expense_id)
-    result = await session.execute(statement)
-    expense = result.scalar_one_or_none()
-    if not expense:
-        raise HTTPException(status_code=404, detail="Expense not found")
+async def delete_loose_expense(expense_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    expense = await get_visible_row(session, LooseExpense, expense_id, ctx, "Expense not found")
     await session.delete(expense)
     await session.commit()
     return {"message": "Expense deleted successfully"}
@@ -2146,12 +2128,8 @@ async def create_loan_repayment(input: LoanRepayment, session: AsyncSession = De
 
 # Analytics: Project Profit Distribution
 @api_router.get("/analytics/project/{project_id}", dependencies=[Depends(require_any_module("projects", "reports"))])
-async def get_project_analytics(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(Project).where(Project.id == project_id)
-    result = await session.execute(statement)
-    project = result.scalar_one_or_none()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
+async def get_project_analytics(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    project = await ensure_project_visible(session, project_id, ctx)
         
     # Customer Payments
     cust_stmt = select(CustomerPayment).where(CustomerPayment.project_id == project_id)
@@ -2183,8 +2161,9 @@ async def get_project_analytics(project_id: str, session: AsyncSession = Depends
     scopes = scope_res.scalars().all()
     scope_adjustment = scope_adjustment_total(scopes)
     total_scope_amount = -scope_adjustment
+    scope_received = []
     for s in scopes:
-        pay_stmt = select(CustomerPayment).where(CustomerPayment.scope_id == s.id)
+        pay_stmt = select(CustomerPayment).where(CustomerPayment.scope_id == s.id, visible_link_clause(CustomerPayment.project_id, ctx))
         pay_res = await session.execute(pay_stmt)
         total_scope_received = sum(p.amount for p in pay_res.scalars().all())
         scope_amt = abs(float(s.contract_amount or 0))
@@ -2233,11 +2212,8 @@ async def get_project_analytics(project_id: str, session: AsyncSession = Depends
     })
 
 @api_router.post("/projects/{project_id}/distribute-profit", dependencies=[Depends(require_module("projects"))])
-async def distribute_project_profit(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(Project).where(Project.id == project_id)
-    result = await session.execute(statement)
-    project = result.scalar_one_or_none()
-    if not project: raise HTTPException(status_code=404, detail="Project not found")
+async def distribute_project_profit(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    project = await ensure_project_visible(session, project_id, ctx)
     if project.profit_distributed: raise HTTPException(status_code=400, detail="Profit already distributed")
     if project.status != ProjectStatus.COMPLETED: raise HTTPException(status_code=400, detail="Only completed projects can have profit distributed")
     cust_stmt = select(CustomerPayment).where(CustomerPayment.project_id == project_id)
@@ -2268,10 +2244,11 @@ class SavePartnerShareInput(PydanticBaseModel):
     profit_percentage: float
 
 @api_router.get("/partner-shares/completed-projects", dependencies=[Depends(require_module("partner-menu"))])
-async def get_partner_shares_completed_projects(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+async def get_partner_shares_completed_projects(session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
     # Requires Alembic migration add_cancelled_project_status (CANCELLED on projectstatus).
     stmt = select(Project).where(
-        (Project.status == ProjectStatus.COMPLETED) | (Project.status == ProjectStatus.CANCELLED)
+        (Project.status == ProjectStatus.COMPLETED) | (Project.status == ProjectStatus.CANCELLED),
+        visible_project_clause(ctx),
     ).order_by(Project.created_at.desc())
     res = await session.execute(stmt)
     projects = res.scalars().all()
@@ -2369,7 +2346,8 @@ async def get_partner_shares_completed_projects(session: AsyncSession = Depends(
         
     # Fetch all settlements for partners
     settlement_stmt = select(StaffTransaction).where(
-        StaffTransaction.transaction_type == StaffTransactionType.SETTLEMENT
+        StaffTransaction.transaction_type == StaffTransactionType.SETTLEMENT,
+        visible_link_clause(StaffTransaction.project_id, ctx),
     )
     settlement_res = await session.execute(settlement_stmt)
     settlements = settlement_res.scalars().all()
@@ -2384,10 +2362,9 @@ async def get_partner_shares_completed_projects(session: AsyncSession = Depends(
     }
 
 @api_router.post("/partner-shares", dependencies=[Depends(require_module("partner-menu"))])
-async def save_partner_share(input: SavePartnerShareInput, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+async def save_partner_share(input: SavePartnerShareInput, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
     # Verify project exists
-    proj = await session.get(Project, input.project_id)
-    if not proj: raise HTTPException(status_code=404, detail="Project not found")
+    proj = await ensure_project_visible(session, input.project_id, ctx)
     
     # Check if a share for this partner and project already exists
     stmt = select(PartnerShare).where(PartnerShare.project_id == input.project_id, PartnerShare.staff_id == input.partner_id)
@@ -2409,24 +2386,24 @@ async def save_partner_share(input: SavePartnerShareInput, session: AsyncSession
     return {"status": "success"}
 
 @api_router.delete("/partner-shares/{share_id}", dependencies=[Depends(require_module("partner-menu"))])
-async def delete_partner_share(share_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    share = await session.get(PartnerShare, share_id)
-    if not share: raise HTTPException(status_code=404, detail="Partner share mapping not found")
+async def delete_partner_share(share_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    share = await get_visible_row(session, PartnerShare, share_id, ctx, "Partner share mapping not found")
     await session.delete(share)
     await session.commit()
     return {"status": "success"}
 
 # Vendor Project Contract Routes
 @api_router.post("/vendor-contracts", dependencies=[Depends(require_module("vendors"))])
-async def create_vendor_contract(input: VendorContract, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+async def create_vendor_contract(input: VendorContract, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    await ensure_project_visible(session, input.project_id, ctx)
     session.add(input)
     await session.commit()
     await session.refresh(input)
     return input
 
 @api_router.get("/vendor-contracts", dependencies=[Depends(require_any_module("vendors", "vendor-payments"))])
-async def get_vendor_contracts(vendor_id: Optional[str] = None, project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    statement = select(VendorContract)
+async def get_vendor_contracts(vendor_id: Optional[str] = None, project_id: Optional[str] = None, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    statement = select(VendorContract).where(visible_link_clause(VendorContract.project_id, ctx))
     if vendor_id:
         statement = statement.where(VendorContract.vendor_id == vendor_id)
     if project_id:
@@ -2435,9 +2412,8 @@ async def get_vendor_contracts(vendor_id: Optional[str] = None, project_id: Opti
     return result.scalars().all()
 
 @api_router.delete("/vendor-contracts/{contract_id}", dependencies=[Depends(require_module("vendors"))])
-async def delete_vendor_contract(contract_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    contract = await session.get(VendorContract, contract_id)
-    if not contract: raise HTTPException(status_code=404, detail="Contract not found")
+async def delete_vendor_contract(contract_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    contract = await get_visible_row(session, VendorContract, contract_id, ctx, "Contract not found")
     await session.delete(contract)
     await session.commit()
     return {"message": "Contract deleted"}
@@ -2519,11 +2495,11 @@ async def delete_inquiry(inquiry_id: str, session: AsyncSession = Depends(get_se
     return {"message": "Inquiry deleted"}
 
 @api_router.put("/vendor-contracts/{contract_id}", dependencies=[Depends(require_module("vendors"))])
-async def update_vendor_contract(contract_id: str, input: VendorContract, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
-    contract = await session.get(VendorContract, contract_id)
-    if not contract: raise HTTPException(status_code=404, detail="Contract not found")
+async def update_vendor_contract(contract_id: str, input: VendorContract, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
+    contract = await get_visible_row(session, VendorContract, contract_id, ctx, "Contract not found")
     
     update_data = input.model_dump(exclude_unset=True, exclude={"id", "created_at"})
+    await ensure_project_visible(session, update_data.get("project_id"), ctx)
     for key, value in update_data.items():
         setattr(contract, key, value)
     
@@ -2532,12 +2508,10 @@ async def update_vendor_contract(contract_id: str, input: VendorContract, sessio
     return contract
 
 @api_router.get("/projects/{project_id}/ledger", dependencies=[Depends(require_module("projects"))])
-async def get_project_ledger(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user)):
+async def get_project_ledger(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
     try:
         # 1. Get Project Details
-        project_stmt = select(Project).where(Project.id == project_id)
-        project = (await session.execute(project_stmt)).scalar_one_or_none()
-        if not project: raise HTTPException(status_code=404, detail="Project not found")
+        project = await ensure_project_visible(session, project_id, ctx)
         
         # 2. Get Inflows (Customer Payments)
         cust_stmt = select(CustomerPayment).where(CustomerPayment.project_id == project_id).order_by(CustomerPayment.payment_date)
@@ -2768,6 +2742,8 @@ async def get_project_ledger(project_id: str, session: AsyncSession = Depends(ge
                 "total_outflow": float(sum((getattr(p, 'amount', 0) or 0) for p in vendor_payments) + sum((getattr(t, 'amount', 0) or 0) for t in staff_transactions) + sum((getattr(e, 'amount', 0) or 0) for e in loose_expenses) + sum(float(abs(w.amount or 0)) for w in additional_works if float(w.amount or 0) < 0) + total_discount)
             }
         })
+    except HTTPException:
+        raise
     except Exception as e:
         import traceback
         error_msg = f"Error in get_project_ledger: {str(e)}\n{traceback.format_exc()}"
