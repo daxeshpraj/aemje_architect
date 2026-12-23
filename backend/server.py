@@ -347,7 +347,14 @@ async def lifespan(app: FastAPI):
     yield
     stop_scheduler()
 
-app = FastAPI(lifespan=lifespan)
+# API docs are off unless ENABLE_API_DOCS=1.
+_api_docs = os.environ.get("ENABLE_API_DOCS") == "1"
+app = FastAPI(
+    lifespan=lifespan,
+    docs_url="/docs" if _api_docs else None,
+    redoc_url="/redoc" if _api_docs else None,
+    openapi_url="/openapi.json" if _api_docs else None,
+)
 API_PREFIX = os.environ.get("API_PREFIX", "/api")
 api_router = APIRouter()
 
@@ -1114,23 +1121,8 @@ async def update_project(project_id: str, input: ProjectUpdate, session: AsyncSe
     return await get_project_with_shares(project, session, ctx)
 
 @api_router.post("/projects/bulk-delete", dependencies=[Depends(require_module("projects"))])
-async def bulk_delete_projects(input: dict, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
-    ids = input.get("ids", [])
-    if not ids: return {"message": "No IDs"}
-    # Validate every id before deleting anything.
-    for pid in ids:
-        _refuse_if_hidden(await ensure_project_visible(session, pid, ctx))
-    await session.execute(sql_delete(ProjectHideLog).where(ProjectHideLog.project_id.in_(ids)))
-    for pid in ids:
-        await session.execute(text(f"DELETE FROM partnershare WHERE project_id = '{pid}'"))
-        await session.execute(text(f"DELETE FROM customerpayment WHERE project_id = '{pid}'"))
-        await session.execute(text(f"DELETE FROM vendorpayment WHERE project_id = '{pid}'"))
-        await session.execute(text(f"DELETE FROM generalexpense WHERE project_id = '{pid}'"))
-        await session.execute(text(f"DELETE FROM stafftransaction WHERE project_id = '{pid}'"))
-        await session.execute(text(f"DELETE FROM projectadditionalwork WHERE project_id = '{pid}'"))
-        await session.execute(text(f"DELETE FROM project WHERE id = '{pid}'"))
-    await session.commit()
-    return {"message": f"Deleted {len(ids)} projects"}
+async def bulk_delete_projects(current_user: User = Depends(get_current_user)):
+    raise HTTPException(status_code=400, detail="Bulk delete of projects is disabled. Delete projects one by one.")
 
 @api_router.delete("/projects/{project_id}", dependencies=[Depends(require_module("projects"))])
 async def delete_project(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
@@ -2023,10 +2015,10 @@ async def bulk_delete_loans(input: dict, session: AsyncSession = Depends(get_ses
         return {"message": "No IDs provided"}
     
     # Delete repayments first
-    await session.execute(text(f"DELETE FROM loanrepayment WHERE loan_id IN ({','.join([f"'{i}'" for i in ids])})"))
+    await session.execute(sql_delete(LoanRepayment).where(LoanRepayment.loan_id.in_(ids)))
     
     # Delete loans
-    await session.execute(text(f"DELETE FROM personalloan WHERE id IN ({','.join([f"'{i}'" for i in ids])})"))
+    await session.execute(sql_delete(PersonalLoan).where(PersonalLoan.id.in_(ids)))
     
     await session.commit()
     return {"message": f"Successfully deleted {len(ids)} records"}
@@ -3925,7 +3917,7 @@ async def delete_backup(filename: str, admin_user: User = Depends(get_admin_user
     return {"message": "Backup deleted", "filename": filename}
 
 @api_router.post("/admin/restart")
-async def restart_server():
+async def restart_server(admin_user: User = Depends(get_admin_user)):
     # Force process exit. IIS will restart it automatically.
     import os
     os._exit(0)
