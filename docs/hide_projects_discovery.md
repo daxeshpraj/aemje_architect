@@ -326,73 +326,78 @@ Where the **project name** is resolved client-side from `/projects`: `StaffTrans
 
 ---
 
-## Coverage (Step B1)
+## Coverage (Steps B1 + B2)
 
-**B1** = handled now: unless a hide manager sends `X-Show-Hidden: 1`, hidden projects and their rows are treated as not existing. Helpers live in `backend/core/hidden.py`. Paths are relative to `/api`.
+**B1 / B2** = handled: unless a hide manager sends `X-Show-Hidden: 1`, hidden projects and their rows are treated as not existing. Helpers live in `backend/core/hidden.py`. **no project link** = nothing to filter. Paths are relative to `/api`. All 187 routes are listed.
 
-| Area | Endpoint | Status | Note |
+| Area | Endpoints | Status | Note |
 |---|---|---|---|
-| Projects | `GET /projects` | **B1** | list leaves out hidden; fields stripped unless can_manage |
-| Projects | `GET /projects/{id}` | **B1** | 404 if hidden; fields stripped |
-| Projects | `PUT /projects/{id}` | **B1** | 404 if hidden; fields stripped |
-| Projects | `POST /projects` | **B1** | fields stripped; a new project is never hidden |
-| Projects | `DELETE /projects/{id}` | **B1** | 404 if hidden; 400 for manager showing hidden; removes hide log first |
-| Projects | `POST /projects/bulk-delete` | **B1** | 404 if hidden; 400 for manager showing hidden; removes hide log first |
-| Projects | `GET /projects/{id}/ledger` | **B1** | 404 if hidden |
-| Projects | `GET /analytics/project/{id}` | **B1** | 404 if hidden |
-| Projects | `POST /projects/{id}/distribute-profit` | **B1** | 404 if hidden |
-| Extra work | `GET/POST /additional-work` | **B1** | list filtered; row and target project checked |
-| Extra work | `PUT/DELETE /additional-work/{id}` | **B1** | list filtered; row and target project checked |
-| Discounts | `GET/POST /discounts` | **B1** | list filtered; row and target project checked |
-| Discounts | `PUT/DELETE /discounts/{id}` | **B1** | list filtered; row and target project checked |
-| Partner shares | `GET /partner-shares/completed-projects` | **B1** | hidden projects and their settlements left out of totals |
-| Partner shares | `POST /partner-shares` | **B1** | 404 if hidden |
-| Partner shares | `DELETE /partner-shares/{id}` | **B1** | 404 if hidden |
-| Client payments / billing | `GET/POST /customer-payments` | **B1** | list filtered; row, project and scope checked |
-| Client payments / billing | `PUT/DELETE /customer-payments/{id}` | **B1** | list filtered; row, project and scope checked |
-| Agency contracts | `GET/POST /vendor-contracts` | **B1** | list filtered; row and target project checked |
-| Agency contracts | `PUT/DELETE /vendor-contracts/{id}` | **B1** | list filtered; row and target project checked |
-| Agency payments | `GET/POST /vendor-payments` | **B1** | list filtered; row and target project checked |
-| Agency payments | `PUT/DELETE /vendor-payments/{id}` | **B1** | list filtered; row and target project checked |
-| Agency / vendor master | `GET/POST /vendors` | no project link | not filtered: a vendor used only on hidden projects is still listed |
-| Agency / vendor master | `GET/PUT /vendors/{id}` | no project link | not filtered: a vendor used only on hidden projects is still listed |
-| Agency / vendor master | `DELETE /vendors/{id}` | no project link | delete fails (DB foreign key) if hidden rows use the vendor |
-| Agency / vendor master | `POST /vendors/bulk-delete` | **B1** | query parameterised (was injectable) |
-| Loose expenses | `GET/POST /loose-expenses` | **B1** | list filtered; row and target project checked |
-| Loose expenses | `PUT/DELETE /loose-expenses/{id}` | **B1** | list filtered; row and target project checked |
-| Purchases | `GET/POST /purchases` | **B1** | list filtered; row and target project checked |
-| Purchases | `PUT/DELETE /purchases/{id}` | **B1** | list filtered; row and target project checked |
-| Files | `GET /uploads/{path}` | **B1** | 404 for a file used only by hidden purchases; task attachments are B2 |
-| Files | `POST /upload` | no project link |  |
-| Turnkey / general expenses | `GET/POST /service-expenses` | no project link | company-level tables |
-| Turnkey / general expenses | `PUT/DELETE /service-expenses/{id}` | no project link | company-level tables |
-| Turnkey / general expenses | `GET/POST /general-expenses` | no project link | company-level tables |
-| Turnkey / general expenses | `PUT/DELETE /general-expenses/{id}` | no project link | company-level tables |
-| Turnkey / general expenses | `POST /general-expenses/bulk-delete` | no project link | company-level tables |
-| Clients | `GET/POST /customers` | not decided | linked by name only, not filtered |
-| Clients | `PUT/DELETE /customers/{id}` | not decided | linked by name only, not filtered |
-| Clients | `GET/POST /inquiries` | not decided | linked by name only, not filtered |
-| Clients | `PUT/DELETE /inquiries/{id}` | not decided | linked by name only, not filtered |
-| Dashboard | `GET /analytics/dashboard` | B2 |  |
-| Reports | `(Reports page)` | B2 | no backend report route; the page reads the B1-filtered lists and analytics |
-| Search | `GET /search` | B2 |  |
-| Staff / bank / cash ledgers | `GET/POST /staff-transactions` | B2 |  |
-| Staff / bank / cash ledgers | `PUT/DELETE /staff-transactions/{id}` | B2 |  |
-| Staff / bank / cash ledgers | `POST /staff-transactions/bulk-delete` | B2 |  |
-| Staff / bank / cash ledgers | `GET /staff/{id}/ledger` | B2 |  |
-| Staff / bank / cash ledgers | `GET /ledger/{type}` | B2 |  |
-| Staff / bank / cash ledgers | `GET /ledger-persons/{type}` | B2 |  |
-| Staff / bank / cash ledgers | `DELETE /staff/{id}` | B2 | also deletes staff transactions, including hidden-project ones |
-| Staff / bank / cash ledgers | `POST /staff/bulk-delete` | B2 | also deletes staff transactions, including hidden-project ones |
-| Tasks | `GET /tasks/projects` | B2 |  |
-| Tasks | `GET /tasks` | B2 |  |
-| Tasks | `GET /tasks/summary` | B2 |  |
-| Tasks | `POST /tasks` | B2 |  |
-| Tasks | `GET/PATCH/DELETE /tasks/{id}` | B2 |  |
-| Tasks | `/tasks/{id}/checklist, attachments, comments, review` | B2 |  |
-| Tasks | `recurring task copy` | B2 |  |
-| Notifications | `/notifications` | B2 |  |
-| Notifications | `scheduler jobs` | B2 |  |
-| DB backup | `GET/POST /admin/backups` | B2 |  |
-| DB backup | `GET/DELETE /admin/backups/{file}` | B2 |  |
-| Import / export | `POST /import/{entity_type}` | B2 | partner-advance import can still attach rows to a hidden project |
+| Projects | `POST/GET /projects`<br>`GET/PUT/DELETE /projects/{project_id}`<br>`POST /projects/bulk-delete` | **B1** | hidden = 404; delete of hidden refused; hide fields stripped |
+| Projects | `GET /analytics/project/{project_id}`<br>`POST /projects/{project_id}/distribute-profit`<br>`GET /projects/{project_id}/ledger` | **B1** | 404 if hidden |
+| Billing | `POST/GET /additional-work`<br>`PUT/DELETE /additional-work/{work_id}`<br>`POST/GET /discounts`<br>`PUT/DELETE /discounts/{discount_id}` | **B1** |  |
+| Client payments | `POST/GET /customer-payments`<br>`PUT/DELETE /customer-payments/{payment_id}` | **B1** |  |
+| Agency payments | `POST/GET /vendor-payments`<br>`PUT/DELETE /vendor-payments/{payment_id}` | **B1 + B2** | B2: hidden vendor_id = 404 |
+| Agency contracts | `POST/GET /vendor-contracts`<br>`DELETE/PUT /vendor-contracts/{contract_id}` | **B1 + B2** | B2: hidden vendor_id = 404 |
+| Agency / vendors | `POST /vendors` | **no project link** | a new vendor has no entries |
+| Agency / vendors | `GET /vendors`<br>`GET/PUT/DELETE /vendors/{vendor_id}`<br>`POST /vendors/bulk-delete` | **B2** | vendor with only hidden entries left out / 404; delete of a used vendor = 400 |
+| Loose expenses | `POST/GET /loose-expenses`<br>`PUT/DELETE /loose-expenses/{expense_id}` | **B1** |  |
+| Purchases | `POST/GET /purchases`<br>`PUT/DELETE /purchases/{purchase_id}` | **B1** |  |
+| Files | `GET /uploads/{file_path:path}` | **B1 + B2** | 404 for files used only by hidden purchases, task attachments or comments |
+| Files | `POST /upload` | **no project link** |  |
+| Partner shares | `GET /partner-shares/completed-projects`<br>`POST /partner-shares`<br>`DELETE /partner-shares/{share_id}` | **B1** |  |
+| Staff | `POST /staff/bulk-delete` | **B2** | 400 if any has rows on hidden projects; SQL injection fixed |
+| Staff | `DELETE /staff/{staff_id}` | **B2** | 400 if rows on hidden projects; bound parameters |
+| Staff | `POST/GET /staff`<br>`GET/PUT /staff/{staff_id}` | **no project link** | staff master |
+| Staff / bank / cash ledgers | `POST/GET /staff-transactions`<br>`PUT/DELETE /staff-transactions/{tx_id}`<br>`POST /staff-transactions/bulk-delete`<br>`GET /staff/{staff_id}/ledger`<br>`GET /ledger/{ledger_type}`<br>`GET /ledger-persons/{ledger_type}` | **B2** | rows and balances exclude hidden |
+| Person master | `GET/POST /person-master`<br>`DELETE /person-master/{p_id}` | **no project link** | names only |
+| Customers | `POST /customers` | **no project link** | not blocked, see open items |
+| Customers | `GET /customers`<br>`PUT/DELETE /customers/{customer_id}` | **B2** | matched by client name; hidden = 404 |
+| Inquiries | `POST/GET /inquiries`<br>`PUT/DELETE /inquiries/{inquiry_id}` | **B2** | follows its customer; hidden = 404 |
+| Dashboard | `GET /analytics/dashboard` | **B2** | includes inquiry counts |
+| Search | `GET /search` | **B2** |  |
+| Import | `POST /import/{entity_type}` | **B2** | partner-advance: hidden or unknown project = row error |
+| DB backup | `GET/POST /admin/backups`<br>`GET/DELETE /admin/backups/{filename}` | **B2** | needs ADMIN and hide manager |
+| Admin | `POST /admin/restart` | **no project link** | has no login check at all, see open items |
+| Tasks | `GET /tasks/health`<br>`GET /tasks/people` | **no project link** |  |
+| Tasks | `GET/POST /tasks/checklist-templates`<br>`PATCH/DELETE /tasks/checklist-templates/{template_id}` | **no project link** |  |
+| Tasks | `GET/POST /tasks/statuses` | **no project link** |  |
+| Tasks | `PATCH /tasks/statuses/{status_id}` | **no project link** |  |
+| Tasks | `DELETE /tasks/statuses/{status_id}` | **B2** | generic message if only hidden tasks use it |
+| Tasks | `GET /tasks/projects` | **B2** | hidden left out of picker |
+| Tasks | `GET /tasks/summary`<br>`GET/POST /tasks` | **B2** | hidden tasks left out; hidden project_id = 404 |
+| Tasks | `GET/PATCH/DELETE /tasks/{task_id}`<br>`POST /tasks/{task_id}/checklist`<br>`PATCH/DELETE /tasks/{task_id}/checklist/{item_id}`<br>`POST /tasks/{task_id}/checklist/import`<br>`POST /tasks/{task_id}/attachments`<br>`DELETE /tasks/{task_id}/attachments/{attachment_id}`<br>`POST /tasks/{task_id}/comments`<br>`POST /tasks/{task_id}/send-for-review`<br>`POST /tasks/{task_id}/review` | **B2** | hidden task = 404 |
+| Notifications | `GET /notifications`<br>`GET /notifications/count`<br>`POST /notifications/{notification_id}/read`<br>`POST /notifications/read-all` | **B2** | links to hidden tasks/projects left out |
+| Loans | `POST/GET /personal-loans`<br>`PUT/DELETE /personal-loans/{loan_id}`<br>`POST /personal-loans/bulk-delete`<br>`GET /personal-loans/analytics/summary`<br>`GET /personal-loans/{loan_id}/details`<br>`DELETE /loan-repayments/{repayment_id}`<br>`POST /loan-repayments` | **no project link** |  |
+| Company expenses | `POST/GET /general-expenses`<br>`PUT/DELETE /general-expenses/{expense_id}`<br>`POST /general-expenses/bulk-delete`<br>`POST/GET /service-expenses`<br>`PUT/DELETE /service-expenses/{expense_id}` | **no project link** |  |
+| Auth / users / masters | `POST /auth/login`<br>`GET /auth/me`<br>`POST /auth/setup-admin`<br>`GET/POST /users`<br>`PUT/DELETE /users/{user_id}`<br>`GET/POST /masters/vendor-types`<br>`DELETE /masters/vendor-types/{vt_id}`<br>`GET/POST /masters/designations`<br>`DELETE /masters/designations/{d_id}`<br>`GET /permissions`<br>`POST /permissions/sync`<br>`GET /ping` | **no project link** |  |
+| Attendance | all `/attendance/...` routes (42) | **no project link** |  |
+
+Not endpoints:
+
+| Item | Status | Note |
+|---|---|---|
+| Due / overdue scheduler | **B2** | no reminders for hidden tasks, for anyone |
+| Reports page, PDF / Excel / CSV | **B1 + B2** | no report or export route exists; the browser builds them from `/projects`, `/vendors`, `/vendor-payments`, `/customer-payments`, `/analytics/project/{id}` |
+
+### Still open
+
+Security
+- `POST /admin/restart` has no authentication; anyone who can reach it can stop the backend.
+- `POST /personal-loans/bulk-delete` and `DELETE /personal-loans/{id}` still build SQL from strings (bulk delete is injectable). Project update / delete routes also build SQL from strings.
+- Any ADMIN can reset a hide manager's password, or create or rename an account to a listed username.
+
+Limits of the filtering
+- Free text is not filtered: a project or client name typed into a record with no project link (company expenses, loans, unlinked staff rows or tasks, person names) stays visible.
+- Vendors are judged by payments and contracts only. Loose expenses and purchases store a typed vendor name, not a vendor id.
+- Customers are matched by exact name (trimmed, any case). Spelling variants stay visible. A customer created or renamed to a hidden-only client name vanishes for non-owners at once.
+- Refusing to delete a staff member or a used vendor shows that something references it.
+- Already downloaded files, existing backup files and browser caches are out of reach.
+
+Existing bugs, not changed
+- `POST /projects/bulk-delete` always fails (`generalexpense.project_id` does not exist).
+- `DELETE /projects/{id}` fails for projects with discounts or tasks.
+- Deleting a customer who has inquiries fails with a server error.
+
+Testing and frontend
+- Tested on in-memory SQLite only, not Postgres. Needs migration `a9c1d2e3f4b5`.
+- Step D: the header toggle, loading hidden photos with the header (image tags cannot send it), and hiding the backup menu from non-owners.

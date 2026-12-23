@@ -16,12 +16,16 @@ import os
 from dataclasses import dataclass
 
 from fastapi import Depends, HTTPException, Request
-from sqlalchemy import or_, select, true
+from sqlalchemy import and_, func, not_, or_, select, true
+from sqlalchemy.exc import IntegrityError
 
 from core.deps import get_current_user
 
 SHOW_HIDDEN_HEADER = "X-Show-Hidden"
 PROJECT_NOT_FOUND = "Project not found"
+VENDOR_NOT_FOUND = "Vendor not found"
+CUSTOMER_NOT_FOUND = "Customer not found"
+CANNOT_DELETE = "This record cannot be deleted"
 HIDDEN_PROJECT_FIELDS = ("is_hidden", "hidden_at", "hidden_by")
 
 
@@ -62,6 +66,13 @@ async def get_hidden_ctx(
     return hidden_ctx_for(request, current_user)
 
 
+async def require_hide_manager(current_user=Depends(get_current_user)):
+    """FastAPI dependency: 403 unless the user is listed in HIDE_MANAGERS."""
+    if not can_manage_hidden(current_user):
+        raise HTTPException(status_code=403, detail="Not enough permissions")
+    return current_user
+
+
 # --- query clauses -----------------------------------------------------------
 
 def hidden_project_ids_subquery():
@@ -85,6 +96,91 @@ def visible_link_clause(column, ctx: HiddenCtx):
     if ctx.show_hidden:
         return true()
     return or_(column.is_(None), column.not_in(hidden_project_ids_subquery()))
+
+
+def visible_vendor_clause(ctx: HiddenCtx):
+    """WHERE clause for Vendor.
+
+    Hidden when the vendor has payments/contracts and all of them are on hidden
+    projects. A vendor with none stays visible.
+    """
+    from server import Vendor, VendorContract, VendorPayment
+
+    if ctx.show_hidden:
+        return true()
+    links = (VendorPayment, VendorContract)
+    no_entries = and_(*[Vendor.id.not_in(select(m.vendor_id)) for m in links])
+    has_visible = [
+        Vendor.id.in_(
+            select(m.vendor_id).where(visible_link_clause(m.project_id, ctx))
+        )
+        for m in links
+    ]
+    return or_(no_entries, *has_visible)
+
+
+def _name_key(column):
+    return func.lower(func.trim(column))
+
+
+def visible_customer_clause(ctx: HiddenCtx):
+    """WHERE clause for Customer (matched to Project.client_name by name).
+
+    Hidden when at least one project has the name and every such project is hidden.
+    """
+    from server import Customer, Project
+
+    if ctx.show_hidden:
+        return true()
+    client = _name_key(Project.client_name)
+    name = _name_key(Customer.name)
+    return or_(
+        name.not_in(select(client).where(Project.is_hidden.is_(True))),
+        name.in_(select(client).where(Project.is_hidden.is_(False))),
+    )
+
+
+def visible_inquiry_clause(ctx: HiddenCtx):
+    """WHERE clause for Inquiry: follows its customer."""
+    from server import Customer, Inquiry
+
+    if ctx.show_hidden:
+        return true()
+    hidden = select(Customer.id).where(not_(visible_customer_clause(ctx)))
+    return or_(Inquiry.customer_id.is_(None), Inquiry.customer_id.not_in(hidden))
+
+
+def visible_notification_clause(ctx: HiddenCtx):
+    """WHERE clause for Notification: drop links to hidden tasks or projects."""
+    from notifications.models import Notification
+    from tasks.models import Task
+
+    if ctx.show_hidden:
+        return true()
+    hidden = hidden_project_ids_subquery()
+    hidden_task = Task.project_id.in_(hidden)
+    return not_(
+        or_(
+            and_(
+                Notification.link_type == "task",
+                or_(
+                    Notification.link_id.in_(select(Task.id).where(hidden_task)),
+                    Notification.link_id.in_(select(Task.code).where(hidden_task)),
+                ),
+            ),
+            and_(
+                Notification.link_type == "project",
+                Notification.link_id.in_(hidden),
+            ),
+        )
+    )
+
+
+async def hidden_ids_for(session, ctx: HiddenCtx) -> set[str]:
+    """Ids this request must not see (for scrubbing stored values)."""
+    if ctx.show_hidden:
+        return set()
+    return set((await session.execute(hidden_project_ids_subquery())).scalars().all())
 
 
 # --- guards ------------------------------------------------------------------
@@ -129,19 +225,106 @@ async def get_visible_row(session, model, row_id, ctx: HiddenCtx, not_found: str
     return row
 
 
+async def _get_listed(session, model, clause, row_id, not_found: str):
+    statement = select(model).where(model.id == row_id, clause)
+    row = (await session.execute(statement)).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail=not_found)
+    return row
+
+
+async def get_visible_vendor(session, vendor_id, ctx: HiddenCtx):
+    from server import Vendor
+
+    return await _get_listed(
+        session, Vendor, visible_vendor_clause(ctx), vendor_id, VENDOR_NOT_FOUND
+    )
+
+
+async def get_visible_customer(session, customer_id, ctx: HiddenCtx):
+    from server import Customer
+
+    return await _get_listed(
+        session, Customer, visible_customer_clause(ctx), customer_id, CUSTOMER_NOT_FOUND
+    )
+
+
+async def get_visible_inquiry(session, inquiry_id, ctx: HiddenCtx):
+    from server import Inquiry
+
+    return await _get_listed(
+        session, Inquiry, visible_inquiry_clause(ctx), inquiry_id, "Inquiry not found"
+    )
+
+
+async def ensure_staff_deletable(session, staff_ids) -> None:
+    """Refuse (generic 400) to delete staff who have rows on hidden projects.
+
+    Applies to everyone: the delete would remove hidden-project data.
+    """
+    from server import PartnerShare, StaffTransaction
+
+    hidden = hidden_project_ids_subquery()
+    for model in (StaffTransaction, PartnerShare):
+        statement = select(model.id).where(
+            model.staff_id.in_(staff_ids), model.project_id.in_(hidden)
+        )
+        if (await session.execute(statement.limit(1))).first() is not None:
+            raise HTTPException(status_code=400, detail=CANNOT_DELETE)
+
+
+async def execute_delete(session, *statements) -> None:
+    """Run delete statements / flush pending deletes and commit.
+
+    A foreign-key violation becomes a generic 400 instead of a server error.
+    """
+    try:
+        for statement in statements:
+            await session.execute(statement)
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        raise HTTPException(status_code=400, detail=CANNOT_DELETE)
+
+
 async def ensure_upload_visible(session, relative_path: str, ctx: HiddenCtx) -> None:
-    """404 a file referenced only by purchases of hidden projects."""
+    """404 a file referenced only by hidden-project purchases or tasks."""
     from server import LoosePurchase
+    from tasks.models import Task, TaskActivity, TaskAttachment
 
     if ctx.show_hidden:
         return
-    refs = select(LoosePurchase.id).where(
-        LoosePurchase.image_url.endswith(relative_path, autoescape=True)
-    )
-    if (await session.execute(refs.limit(1))).first() is None:
-        return
-    visible = refs.where(visible_link_clause(LoosePurchase.project_id, ctx))
-    if (await session.execute(visible.limit(1))).first() is None:
+
+    def matches(column):
+        return column.endswith(relative_path, autoescape=True)
+
+    sources = [
+        (
+            select(LoosePurchase.id).where(matches(LoosePurchase.image_url)),
+            LoosePurchase.project_id,
+        ),
+        *[
+            (
+                select(model.id)
+                .join(Task, Task.id == model.task_id)
+                .where(matches(column)),
+                Task.project_id,
+            )
+            for model, column in (
+                (TaskAttachment, TaskAttachment.file_url),
+                (TaskActivity, TaskActivity.attachment_url),
+            )
+        ],
+    ]
+    referenced = False
+    for refs, project_column in sources:
+        if (await session.execute(refs.limit(1))).first() is None:
+            continue
+        referenced = True
+        visible = refs.where(visible_link_clause(project_column, ctx))
+        if (await session.execute(visible.limit(1))).first() is not None:
+            return
+    if referenced:
         raise HTTPException(status_code=404, detail="File not found")
 
 

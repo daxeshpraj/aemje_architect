@@ -16,6 +16,7 @@ from typing import Optional
 from sqlalchemy import and_, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.hidden import HiddenCtx, visible_link_clause
 from core.timeutil import IST, UTC
 from notifications.models import NotificationSchedulerLock, _utcnow_naive
 from notifications.service import notify
@@ -106,6 +107,8 @@ async def run_due_today_job(session_factory) -> None:
             Task.due_at.is_not(None),
             Task.due_at >= start,
             Task.due_at < end,
+            # Nobody gets reminders for tasks of hidden projects.
+            visible_link_clause(Task.project_id, HiddenCtx()),
         )
         if done_ids:
             stmt = stmt.where(Task.status_id.notin_(list(done_ids)))
@@ -138,6 +141,7 @@ async def run_overdue_job(session_factory) -> None:
             Task.completed_at.is_(None),
             Task.due_at.is_not(None),
             Task.due_at < now,
+            visible_link_clause(Task.project_id, HiddenCtx()),
         )
         if done_ids:
             stmt = stmt.where(Task.status_id.notin_(list(done_ids)))

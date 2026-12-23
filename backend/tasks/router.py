@@ -18,6 +18,16 @@ from core.deps import (
     require_module,
     user_has_module,
 )
+from core.hidden import (
+    CANNOT_DELETE,
+    HiddenCtx,
+    ensure_project_visible,
+    get_hidden_ctx,
+    get_visible_row,
+    hidden_ids_for,
+    visible_link_clause,
+    visible_project_clause,
+)
 from core.timeutil import IST, UTC
 from tasks.models import (
     ChecklistTemplate,
@@ -339,11 +349,11 @@ async def _require_any_edit(session: AsyncSession, user, task: Task) -> Tuple[bo
     return full, status_only
 
 
-async def _get_task_or_404(session: AsyncSession, task_id: str) -> Task:
-    row = await session.get(Task, task_id)
-    if row is None:
-        raise HTTPException(status_code=404, detail="Task not found")
-    return row
+async def _get_task_or_404(
+    session: AsyncSession, task_id: str, ctx: HiddenCtx
+) -> Task:
+    """A task of a hidden project does not exist."""
+    return await get_visible_row(session, Task, task_id, ctx, "Task not found")
 
 
 def _ist_day_start_utc(day: DateOnly) -> datetime:
@@ -600,11 +610,12 @@ async def tasks_summary(
     scope: str = Query(default="my"),
     session: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
+    ctx: HiddenCtx = Depends(get_hidden_ctx),
 ):
     if to_date < from_date:
         raise HTTPException(status_code=400, detail="'to' must be on or after 'from'")
     scope = (scope or "my").strip().lower()
-    tasks = await _scoped_tasks(session, current_user, scope)
+    tasks = await _scoped_tasks(session, current_user, scope, ctx)
     start = _ist_day_start_utc(from_date)
     end = _ist_day_end_exclusive_utc(to_date)
     now = _utcnow_naive()
@@ -663,11 +674,11 @@ async def tasks_summary(
 
 
 async def _scoped_tasks(
-    session: AsyncSession, current_user, scope: str
+    session: AsyncSession, current_user, scope: str, ctx: HiddenCtx
 ) -> List[Task]:
     scope = (scope or "my").strip().lower()
     is_admin = await _is_tasks_admin(session, current_user)
-    stmt = select(Task)
+    stmt = select(Task).where(visible_link_clause(Task.project_id, ctx))
 
     if scope == "all":
         if not is_admin:
@@ -722,12 +733,13 @@ async def list_tasks(
     page_size: int = Query(default=20, ge=1, le=200),
     session: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
+    ctx: HiddenCtx = Depends(get_hidden_ctx),
 ):
     scope = (scope or "my").strip().lower()
     is_admin = await _is_tasks_admin(session, current_user)
     now = _utcnow_naive()
 
-    conditions = []
+    conditions = [visible_link_clause(Task.project_id, ctx)]
     if scope == "all":
         if not is_admin:
             raise HTTPException(status_code=403, detail="Not enough permissions")
@@ -882,13 +894,13 @@ async def list_task_people(session: AsyncSession = Depends(get_session)):
     response_model=List[TaskProjectOut],
     dependencies=[_tasks_user],
 )
-async def list_task_projects(session: AsyncSession = Depends(get_session)):
+async def list_task_projects(session: AsyncSession = Depends(get_session), ctx: HiddenCtx = Depends(get_hidden_ctx)):
     """Active projects for task project select/filter."""
     from server import Project, ProjectStatus
 
     result = await session.execute(
         select(Project.id, Project.name)
-        .where(Project.status == ProjectStatus.ACTIVE)
+        .where(Project.status == ProjectStatus.ACTIVE, visible_project_clause(ctx))
         .order_by(Project.name)
     )
     return [TaskProjectOut(id=row[0], name=row[1]) for row in result.all()]
@@ -971,6 +983,7 @@ async def update_status(
 async def delete_status(
     status_id: str,
     session: AsyncSession = Depends(get_session),
+    ctx: HiddenCtx = Depends(get_hidden_ctx),
 ):
     row = await session.get(TaskStatus, status_id)
     if row is None:
@@ -982,7 +995,18 @@ async def delete_status(
         )
     ).scalar() or 0
     if in_use:
-        raise HTTPException(status_code=400, detail="Status is in use by tasks")
+        visible = (
+            await session.execute(
+                select(func.count())
+                .select_from(Task)
+                .where(
+                    Task.status_id == status_id,
+                    visible_link_clause(Task.project_id, ctx),
+                )
+            )
+        ).scalar() or 0
+        detail = "Status is in use by tasks" if visible else CANNOT_DELETE
+        raise HTTPException(status_code=400, detail=detail)
 
     if row.automation in (TaskAutomation.CREATION, TaskAutomation.COMPLETION):
         others = (
@@ -1098,6 +1122,7 @@ async def create_task(
     body: TaskCreate,
     session: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
+    ctx: HiddenCtx = Depends(get_hidden_ctx),
 ):
     from server import User
 
@@ -1123,10 +1148,7 @@ async def create_task(
         status = await _creation_status(session)
 
     if body.project_id:
-        from server import Project
-
-        if await session.get(Project, body.project_id) is None:
-            raise HTTPException(status_code=400, detail="project not found")
+        await ensure_project_visible(session, body.project_id, ctx)
 
     now = _utcnow_naive()
     code = await _next_task_code(session)
@@ -1185,7 +1207,7 @@ async def create_task(
         pass
 
     await session.commit()
-    return await _task_detail(session, task.id)
+    return await _task_detail(session, task.id, ctx)
 
 
 @router.get(
@@ -1197,11 +1219,12 @@ async def get_task(
     task_id: str,
     session: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
+    ctx: HiddenCtx = Depends(get_hidden_ctx),
 ):
-    task = await _get_task_or_404(session, task_id)
+    task = await _get_task_or_404(session, task_id, ctx)
     if not await _can_view_task(session, current_user, task):
         raise HTTPException(status_code=403, detail="Not enough permissions")
-    return await _task_detail(session, task_id)
+    return await _task_detail(session, task_id, ctx)
 
 
 @router.patch(
@@ -1214,10 +1237,11 @@ async def update_task(
     body: TaskUpdate,
     session: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
+    ctx: HiddenCtx = Depends(get_hidden_ctx),
 ):
     from server import User
 
-    task = await _get_task_or_404(session, task_id)
+    task = await _get_task_or_404(session, task_id, ctx)
     full, status_only = await _require_any_edit(session, current_user, task)
     data = body.model_dump(exclude_unset=True)
     reminders_set = "reminders" in data
@@ -1248,10 +1272,7 @@ async def update_task(
         if data["status_id"] not in statuses:
             raise HTTPException(status_code=400, detail="status not found")
     if "project_id" in data and data["project_id"]:
-        from server import Project
-
-        if await session.get(Project, data["project_id"]) is None:
-            raise HTTPException(status_code=400, detail="project not found")
+        await ensure_project_visible(session, data["project_id"], ctx)
     if "due_at" in data and data["due_at"] is not None:
         due = data["due_at"]
         if isinstance(due, datetime) and due.tzinfo is not None:
@@ -1385,7 +1406,7 @@ async def update_task(
         _touch(task)
         session.add(task)
         await session.commit()
-        return await _task_detail(session, task.id)
+        return await _task_detail(session, task.id, ctx)
 
     if admin_approved:
         old_rs = task.review_status
@@ -1432,7 +1453,7 @@ async def update_task(
     _touch(task)
     session.add(task)
     await session.commit()
-    return await _task_detail(session, task.id)
+    return await _task_detail(session, task.id, ctx)
 
 
 @router.delete(
@@ -1443,8 +1464,9 @@ async def delete_task(
     task_id: str,
     session: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
+    ctx: HiddenCtx = Depends(get_hidden_ctx),
 ):
-    task = await _get_task_or_404(session, task_id)
+    task = await _get_task_or_404(session, task_id, ctx)
     is_admin = await _is_tasks_admin(session, current_user)
     if task.created_by != current_user.id and not is_admin:
         raise HTTPException(status_code=403, detail="Not enough permissions")
@@ -1482,8 +1504,9 @@ async def add_checklist_item(
     body: ChecklistItemCreate,
     session: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
+    ctx: HiddenCtx = Depends(get_hidden_ctx),
 ):
-    task = await _get_task_or_404(session, task_id)
+    task = await _get_task_or_404(session, task_id, ctx)
     await _require_full_edit(session, current_user, task)
 
     if body.sort_order is None:
@@ -1532,8 +1555,9 @@ async def update_checklist_item(
     body: ChecklistItemUpdate,
     session: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
+    ctx: HiddenCtx = Depends(get_hidden_ctx),
 ):
-    task = await _get_task_or_404(session, task_id)
+    task = await _get_task_or_404(session, task_id, ctx)
     await _require_full_edit(session, current_user, task)
     item = await session.get(TaskChecklistItem, item_id)
     if item is None or item.task_id != task_id:
@@ -1585,8 +1609,9 @@ async def delete_checklist_item(
     item_id: str,
     session: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
+    ctx: HiddenCtx = Depends(get_hidden_ctx),
 ):
-    task = await _get_task_or_404(session, task_id)
+    task = await _get_task_or_404(session, task_id, ctx)
     await _require_full_edit(session, current_user, task)
     item = await session.get(TaskChecklistItem, item_id)
     if item is None or item.task_id != task_id:
@@ -1617,8 +1642,9 @@ async def import_checklist(
     body: ChecklistImportBody,
     session: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
+    ctx: HiddenCtx = Depends(get_hidden_ctx),
 ):
-    task = await _get_task_or_404(session, task_id)
+    task = await _get_task_or_404(session, task_id, ctx)
     await _require_full_edit(session, current_user, task)
     tmpl = await session.get(ChecklistTemplate, body.template_id)
     if tmpl is None or not tmpl.is_active:
@@ -1670,8 +1696,9 @@ async def add_attachment(
     body: AttachmentCreate,
     session: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
+    ctx: HiddenCtx = Depends(get_hidden_ctx),
 ):
-    task = await _get_task_or_404(session, task_id)
+    task = await _get_task_or_404(session, task_id, ctx)
     await _require_full_edit(session, current_user, task)
     row = TaskAttachment(
         id=str(uuid.uuid4()),
@@ -1712,8 +1739,9 @@ async def delete_attachment(
     attachment_id: str,
     session: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
+    ctx: HiddenCtx = Depends(get_hidden_ctx),
 ):
-    task = await _get_task_or_404(session, task_id)
+    task = await _get_task_or_404(session, task_id, ctx)
     await _require_full_edit(session, current_user, task)
     row = await session.get(TaskAttachment, attachment_id)
     if row is None or row.task_id != task_id:
@@ -1746,8 +1774,9 @@ async def add_comment(
     body: CommentCreate,
     session: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
+    ctx: HiddenCtx = Depends(get_hidden_ctx),
 ):
-    task = await _get_task_or_404(session, task_id)
+    task = await _get_task_or_404(session, task_id, ctx)
     if not await _can_view_task(session, current_user, task):
         raise HTTPException(status_code=403, detail="Not enough permissions")
     text = (body.text or "").strip()
@@ -1796,8 +1825,9 @@ async def send_for_review(
     task_id: str,
     session: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
+    ctx: HiddenCtx = Depends(get_hidden_ctx),
 ):
-    task = await _get_task_or_404(session, task_id)
+    task = await _get_task_or_404(session, task_id, ctx)
     if not task.reviewer_id:
         raise HTTPException(status_code=400, detail="Task has no reviewer")
     if task.reviewer_id == task.assignee_id:
@@ -1831,8 +1861,9 @@ async def review_task(
     body: ReviewBody,
     session: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
+    ctx: HiddenCtx = Depends(get_hidden_ctx),
 ):
-    task = await _get_task_or_404(session, task_id)
+    task = await _get_task_or_404(session, task_id, ctx)
     if task.reviewer_id != current_user.id:
         raise HTTPException(status_code=403, detail="Only the reviewer may decide")
     if task.review_status != TaskReviewStatus.SENT:
@@ -1936,11 +1967,13 @@ async def review_task(
     _touch(task)
     session.add(task)
     await session.commit()
-    return await _task_detail(session, task.id)
+    return await _task_detail(session, task.id, ctx)
 
 
-async def _task_detail(session: AsyncSession, task_id: str) -> TaskDetailOut:
-    task = await _get_task_or_404(session, task_id)
+async def _task_detail(
+    session: AsyncSession, task_id: str, ctx: HiddenCtx
+) -> TaskDetailOut:
+    task = await _get_task_or_404(session, task_id, ctx)
     now = _utcnow_naive()
     statuses = await _status_map(session)
 
@@ -2021,10 +2054,17 @@ async def _task_detail(session: AsyncSession, task_id: str) -> TaskDetailOut:
         att = AttachmentOut.model_validate(a)
         att.uploaded_by_name = names.get(a.uploaded_by)
         attachments.append(att)
+    hidden_ids = await hidden_ids_for(session, ctx)
     activity = []
     for a in activity_rows:
         act = ActivityOut.model_validate(a)
         act.actor_name = names.get(a.actor_id)
+        if act.field == "project_id":
+            # Do not reveal a hidden project through the change history.
+            if act.from_value in hidden_ids:
+                act.from_value = None
+            if act.to_value in hidden_ids:
+                act.to_value = None
         activity.append(act)
 
     return TaskDetailOut(

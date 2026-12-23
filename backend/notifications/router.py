@@ -9,6 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.deps import get_current_user, get_session
+from core.hidden import HiddenCtx, get_hidden_ctx, visible_notification_clause
 from notifications.models import Notification, _utcnow_naive
 from notifications.schemas import (
     NotificationCountOut,
@@ -38,8 +39,12 @@ async def list_notifications(
     limit: int = Query(default=30, ge=1, le=100),
     session: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
+    ctx: HiddenCtx = Depends(get_hidden_ctx),
 ):
-    conditions = [Notification.user_id == current_user.id]
+    conditions = [
+        Notification.user_id == current_user.id,
+        visible_notification_clause(ctx),
+    ]
     if unread == 1:
         conditions.append(Notification.read_at.is_(None))
     elif unread == 0:
@@ -59,6 +64,7 @@ async def list_notifications(
             .where(
                 Notification.user_id == current_user.id,
                 Notification.read_at.is_(None),
+                visible_notification_clause(ctx),
             )
         )
     ).scalar() or 0
@@ -72,6 +78,7 @@ async def list_notifications(
 async def unread_count(
     session: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
+    ctx: HiddenCtx = Depends(get_hidden_ctx),
 ):
     n = (
         await session.execute(
@@ -80,6 +87,7 @@ async def unread_count(
             .where(
                 Notification.user_id == current_user.id,
                 Notification.read_at.is_(None),
+                visible_notification_clause(ctx),
             )
         )
     ).scalar() or 0
@@ -91,9 +99,18 @@ async def mark_read(
     notification_id: str,
     session: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
+    ctx: HiddenCtx = Depends(get_hidden_ctx),
 ):
-    row = await session.get(Notification, notification_id)
-    if row is None or row.user_id != current_user.id:
+    row = (
+        await session.execute(
+            select(Notification).where(
+                Notification.id == notification_id,
+                Notification.user_id == current_user.id,
+                visible_notification_clause(ctx),
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
         raise HTTPException(status_code=404, detail="Notification not found")
     if row.read_at is None:
         row.read_at = _utcnow_naive()
@@ -107,11 +124,13 @@ async def mark_read(
 async def mark_all_read(
     session: AsyncSession = Depends(get_session),
     current_user=Depends(get_current_user),
+    ctx: HiddenCtx = Depends(get_hidden_ctx),
 ):
     result = await session.execute(
         select(Notification).where(
             Notification.user_id == current_user.id,
             Notification.read_at.is_(None),
+            visible_notification_clause(ctx),
         )
     )
     now = _utcnow_naive()
