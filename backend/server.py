@@ -21,7 +21,7 @@ from enum import Enum
 from sqlmodel import SQLModel, Field, Session, create_engine, select, Relationship
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy import DateTime, text, extract, or_, cast, String
+from sqlalchemy import CheckConstraint, DateTime, text, extract, or_, cast, String
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 
@@ -40,6 +40,7 @@ from core.deps import (  # noqa: E402
     require_module,
     user_has_module,
 )
+from core.hidden import can_manage_hidden  # noqa: E402
 from attendance.router import router as attendance_router  # noqa: E402
 from attendance import models as attendance_models  # noqa: E402,F401
 from tasks.router import router as tasks_router  # noqa: E402
@@ -630,6 +631,22 @@ class Project(SQLModel, table=True):
     end_date: Optional[datetime] = naive_dt(default=None)
     description: Optional[str] = None
     profit_distributed: bool = False
+    # Hidden projects: columns added by Alembic revision a9c1d2e3f4b5.
+    is_hidden: bool = Field(default=False, index=True, sa_column_kwargs={"server_default": text("false")})
+    hidden_at: Optional[datetime] = naive_dt(default=None)
+    hidden_by: Optional[str] = None  # user.id
+    created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+class ProjectHideLog(SQLModel, table=True):
+    """Audit of HIDE / UNHIDE. Alembic-owned: keep out of the lifespan create_all list."""
+    __table_args__ = (
+        CheckConstraint("action IN ('HIDE', 'UNHIDE')", name="ck_projecthidelog_action"),
+    )
+
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    project_id: str = Field(foreign_key="project.id", index=True)
+    action: str  # 'HIDE' | 'UNHIDE'
+    user_id: str
     created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 class Vendor(SQLModel, table=True):
@@ -3065,6 +3082,7 @@ async def login(input: LoginInput, session: AsyncSession = Depends(get_session))
             "profile_image": user.profile_image,
             "linked_staff_id": user.linked_staff_id,
             "has_direct_reports": has_reports,
+            "can_manage_hidden": can_manage_hidden(user),
         }
     }
 
@@ -3090,6 +3108,7 @@ async def get_me(
         "profile_image": current_user.profile_image,
         "linked_staff_id": current_user.linked_staff_id,
         "has_direct_reports": has_reports,
+        "can_manage_hidden": can_manage_hidden(current_user),
     }
 
 
