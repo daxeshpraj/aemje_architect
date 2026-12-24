@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import axios from 'axios';
 import { Lock, User, AlertCircle, Loader2 } from 'lucide-react';
+import { clearShowHidden } from '@/lib/hiddenProjects';
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 
@@ -24,6 +25,7 @@ const Login = ({ onLoginSuccess }) => {
       const { access_token, user } = response.data;
       localStorage.setItem('token', access_token);
       localStorage.setItem('user', JSON.stringify(user));
+      clearShowHidden();
 
       onLoginSuccess(user);
     } catch (err) {

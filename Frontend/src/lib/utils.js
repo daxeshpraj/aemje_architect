@@ -1,5 +1,6 @@
 import { clsx } from "clsx";
 import { twMerge } from "tailwind-merge"
+import { withShowHidden } from "@/lib/hiddenProjects";
 
 export function cn(...inputs) {
   return twMerge(clsx(inputs));
@@ -13,5 +14,5 @@ export function getFileUrl(storedUrl) {
   }
   const token = localStorage.getItem("token");
   const qs = token ? `?token=${encodeURIComponent(token)}` : "";
-  return `/api${storedUrl}${qs}`;
+  return withShowHidden(`/api${storedUrl}${qs}`);
 }

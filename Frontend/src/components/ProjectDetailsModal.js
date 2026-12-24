@@ -1,13 +1,18 @@
 import { useState, useEffect } from "react";
 import axios from "axios";
 import { X, Target, CheckCircle2, AlertCircle } from "lucide-react";
+import HideProjectsDialog from "./HideProjectsDialog";
+import { canManageHidden, isShowHiddenOn } from "@/lib/hiddenProjects";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
 
-const ProjectDetailsModal = ({ project, onClose }) => {
+const ProjectDetailsModal = ({ project, onClose, onChanged }) => {
   const [analytics, setAnalytics] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [hideAction, setHideAction] = useState(null);
+  const owner = canManageHidden();
+  const hiddenNow = !!project.is_hidden && isShowHiddenOn();
 
   useEffect(() => {
     fetchData();
@@ -46,9 +51,20 @@ const ProjectDetailsModal = ({ project, onClose }) => {
             <h2 className="text-xl font-bold text-slate-900">{project.name}</h2>
             <p className="text-sm text-slate-500 font-medium">{project.client_name}</p>
           </div>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 transition-colors">
-            <X className="w-6 h-6" />
-          </button>
+          <div className="flex items-center gap-2">
+            {owner && (
+              <button
+                type="button"
+                onClick={() => setHideAction(hiddenNow ? "unhide" : "hide")}
+                className="px-3 py-1.5 text-sm rounded-lg border border-slate-300 text-slate-800"
+              >
+                {hiddenNow ? "Unhide project" : "Hide project"}
+              </button>
+            )}
+            <button onClick={onClose} className="text-gray-400 hover:text-gray-600 transition-colors">
+              <X className="w-6 h-6" />
+            </button>
+          </div>
         </div>
 
         <div className="p-6 space-y-8">
@@ -251,6 +267,17 @@ const ProjectDetailsModal = ({ project, onClose }) => {
            <button onClick={onClose} className="px-10 py-2 bg-white border border-slate-200 rounded-lg text-sm font-bold text-slate-700 hover:bg-slate-100 transition-all">Close Details</button>
         </div>
       </div>
+      {hideAction && (
+        <HideProjectsDialog
+          mode={hideAction}
+          projectIds={[project.id]}
+          onClose={() => setHideAction(null)}
+          onDone={() => {
+            setHideAction(null);
+            onChanged?.();
+          }}
+        />
+      )}
     </div>
   );
 };

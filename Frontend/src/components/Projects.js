@@ -5,6 +5,8 @@ import { Plus, Edit2, Trash2, Eye, DollarSign, TrendingUp, ArrowLeft, Search, Fi
 import ProjectModal from "./ProjectModal";
 import ProjectDetailsModal from "./ProjectDetailsModal";
 import ProjectLedger from "./ProjectLedger";
+import HideProjectsDialog from "./HideProjectsDialog";
+import { canManageHidden, isShowHiddenOn } from "@/lib/hiddenProjects";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
@@ -25,6 +27,10 @@ const Projects = ({ onUpdate, onBack, canGoBack, openTarget, onOpenTargetConsume
   const [statusFilter, setStatusFilter] = useState("all");
   const [typeFilter, setTypeFilter] = useState("all");
   const [yearFilter, setYearFilter] = useState("all");
+  const owner = canManageHidden();
+  const showHidden = isShowHiddenOn();
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [hideAction, setHideAction] = useState(null);
 
   useEffect(() => {
     fetchProjects();
@@ -176,8 +182,30 @@ const Projects = ({ onUpdate, onBack, canGoBack, openTarget, onOpenTargetConsume
     setYearFilter("all");
   };
 
+  const shownIds = filteredProjects.map((p) => p.id);
+  const selectedShown = selectedIds.filter((id) => shownIds.includes(id));
+  const allShownSelected = shownIds.length > 0 && shownIds.every((id) => selectedIds.includes(id));
+
+  const toggleSelected = (id) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const toggleSelectAllShown = () => {
+    setSelectedIds((prev) => {
+      if (allShownSelected) return prev.filter((id) => !shownIds.includes(id));
+      return Array.from(new Set([...prev, ...shownIds]));
+    });
+  };
+
+  const afterHideAction = () => {
+    setHideAction(null);
+    setSelectedIds([]);
+    fetchProjects();
+    onUpdate?.();
+  };
+
   if (view === 'ledger' && ledgerProject) {
-    return <ProjectLedger project={ledgerProject} onBack={() => setView('list')} onUpdate={fetchProjects} />;
+    return <ProjectLedger project={ledgerProject} onBack={() => { setView('list'); fetchProjects(); }} onUpdate={fetchProjects} />;
   }
 
   if (loading) {
@@ -336,11 +364,48 @@ const Projects = ({ onUpdate, onBack, canGoBack, openTarget, onOpenTargetConsume
         </div>
       </div>
 
+      {owner && (
+        <div className="flex flex-wrap items-center gap-3 bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-lg px-4 py-3">
+          <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+            <input type="checkbox" checked={allShownSelected} onChange={toggleSelectAllShown} />
+            Select all shown
+          </label>
+          <span className="text-sm text-gray-600 dark:text-gray-400">{selectedShown.length} selected</span>
+          <button
+            type="button"
+            disabled={selectedShown.length === 0}
+            onClick={() => setHideAction("hide")}
+            className="px-3 py-1.5 rounded-lg text-sm bg-slate-900 text-white disabled:opacity-40"
+          >
+            Hide selected ({selectedShown.length})
+          </button>
+          {showHidden && (
+            <button
+              type="button"
+              disabled={selectedShown.length === 0}
+              onClick={() => setHideAction("unhide")}
+              className="px-3 py-1.5 rounded-lg text-sm border border-slate-300 dark:border-gray-600 disabled:opacity-40"
+            >
+              Unhide selected ({selectedShown.length})
+            </button>
+          )}
+        </div>
+      )}
+
       {filteredProjects.length > 0 ? (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
           {filteredProjects.map((project) => (
-            <div key={project.id} className="bg-white dark:bg-gray-900 rounded-lg shadow-sm border border-gray-200 dark:border-gray-800 p-6 hover:shadow-md transition-shadow group">
+            <div key={project.id} className={`bg-white dark:bg-gray-900 rounded-lg shadow-sm border border-gray-200 dark:border-gray-800 p-6 hover:shadow-md transition-shadow group ${project.is_hidden ? "opacity-60" : ""}`}>
               <div className="flex justify-between items-start mb-3">
+                {owner && (
+                  <input
+                    type="checkbox"
+                    className="mt-1 mr-3"
+                    checked={selectedIds.includes(project.id)}
+                    onChange={() => toggleSelected(project.id)}
+                    aria-label={`Select ${project.name}`}
+                  />
+                )}
                 <div className="flex-1">
                   <h3 className="text-lg font-semibold text-gray-900 dark:text-white mb-1">{project.name}</h3>
                   <p className="text-sm text-gray-600 dark:text-gray-400">{project.client_name}</p>
@@ -360,6 +425,11 @@ const Projects = ({ onUpdate, onBack, canGoBack, openTarget, onOpenTargetConsume
                   {isOverdue(project) && (
                     <span className="px-2 py-1 text-xs font-medium rounded-full bg-red-100 text-red-800 animate-pulse">
                       Overdue
+                    </span>
+                  )}
+                  {owner && project.is_hidden && (
+                    <span className="px-2 py-1 text-xs font-medium rounded-full bg-gray-200 text-gray-700 dark:bg-gray-700 dark:text-gray-200">
+                      Hidden
                     </span>
                   )}
                 </div>
@@ -456,6 +526,20 @@ const Projects = ({ onUpdate, onBack, canGoBack, openTarget, onOpenTargetConsume
             setSelectedProject(null);
             onUpdate();
           }}
+          onChanged={() => {
+            setSelectedProject(null);
+            fetchProjects();
+            onUpdate?.();
+          }}
+        />
+      )}
+
+      {hideAction && (
+        <HideProjectsDialog
+          mode={hideAction}
+          projectIds={selectedShown}
+          onClose={() => setHideAction(null)}
+          onDone={afterHideAction}
         />
       )}
     </div>

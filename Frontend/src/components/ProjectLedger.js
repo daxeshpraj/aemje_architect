@@ -11,6 +11,8 @@ import {
   generateProjectLedgerPDF,
   generateAdditionalWorkPDF,
 } from '../utils/pdfGenerator';
+import HideProjectsDialog from './HideProjectsDialog';
+import { canManageHidden, isShowHiddenOn } from '@/lib/hiddenProjects';
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
@@ -30,6 +32,9 @@ const ProjectLedger = ({ project, onBack, onUpdate }) => {
   const [additionalWorks, setAdditionalWorks] = useState([]);
   const [isWorkModalOpen, setIsWorkModalOpen] = useState(false);
   const [editingWork, setEditingWork] = useState(null);
+  const [hideAction, setHideAction] = useState(null);
+  const owner = canManageHidden();
+  const hiddenNow = !!project.is_hidden && isShowHiddenOn();
 
   useEffect(() => {
     fetchLedger();
@@ -228,6 +233,15 @@ const ProjectLedger = ({ project, onBack, onUpdate }) => {
         </div>
         
         <div className="flex items-center gap-2">
+          {owner && (
+            <button
+              type="button"
+              onClick={() => setHideAction(hiddenNow ? "unhide" : "hide")}
+              className="px-3 py-2 text-sm rounded-lg border border-gray-200 dark:border-gray-700"
+            >
+              {hiddenNow ? "Unhide project" : "Hide project"}
+            </button>
+          )}
           <button
             onClick={fetchLedger}
             disabled={loading}
@@ -631,6 +645,19 @@ const ProjectLedger = ({ project, onBack, onUpdate }) => {
             setEditingWork(null);
             fetchAdditionalWorks();
             fetchLedger();
+          }}
+        />
+      )}
+
+      {hideAction && (
+        <HideProjectsDialog
+          mode={hideAction}
+          projectIds={[project.id]}
+          onClose={() => setHideAction(null)}
+          onDone={() => {
+            setHideAction(null);
+            onUpdate?.();
+            onBack?.();
           }}
         />
       )}

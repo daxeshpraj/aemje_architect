@@ -2,6 +2,7 @@
 
 import axios from "axios";
 import { refreshNotifications } from "@/lib/notificationAlerts";
+import { withShowHidden } from "@/lib/hiddenProjects";
 
 export const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 export const API = `${BACKEND_URL}/api`;
@@ -442,9 +443,11 @@ export function uploadFileUrl(pathOrUrl) {
   if (!pathOrUrl) return "";
   if (/^https?:\/\//i.test(pathOrUrl)) return pathOrUrl;
   const p = pathOrUrl.startsWith("/") ? pathOrUrl : `/${pathOrUrl}`;
-  if (p.startsWith("/api/")) return `${BACKEND_URL}${p}`;
-  if (p.startsWith("/uploads/")) return `${BACKEND_URL}/api${p}`;
-  return `${BACKEND_URL}/api/uploads/${p.replace(/^\//, "")}`;
+  let url;
+  if (p.startsWith("/api/")) url = `${BACKEND_URL}${p}`;
+  else if (p.startsWith("/uploads/")) url = `${BACKEND_URL}/api${p}`;
+  else url = `${BACKEND_URL}/api/uploads/${p.replace(/^\//, "")}`;
+  return withShowHidden(url);
 }
 
 export function formatActivityLine(act, { statusNames = {} } = {}) {

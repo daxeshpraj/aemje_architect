@@ -62,6 +62,14 @@ import {
   ListTodo,
 } from "lucide-react";
 import NotificationBell from "@/components/NotificationBell";
+import HiddenProjectsLog from "@/components/HiddenProjectsLog";
+import { Switch } from "@/components/ui/switch";
+import {
+  canManageHidden,
+  clearShowHidden,
+  isShowHiddenOn,
+  setShowHidden,
+} from "@/lib/hiddenProjects";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 
@@ -111,6 +119,11 @@ axios.interceptors.request.use(
     if (token) {
       config.headers.Authorization = `Bearer ${token}`;
     }
+    if (isShowHiddenOn()) {
+      config.headers["X-Show-Hidden"] = "1";
+    } else if (config.headers) {
+      delete config.headers["X-Show-Hidden"];
+    }
     return config;
   },
   (error) => {
@@ -124,6 +137,7 @@ axios.interceptors.response.use(
     if (error.response && error.response.status === 401) {
       localStorage.removeItem("token");
       localStorage.removeItem("user");
+      clearShowHidden();
       // Use setImmediate or similar to avoid state updates during render if needed, 
       // but here we just want to trigger a redirect or state change.
       // A simple reload is the most reliable way to reset the app state.
@@ -160,6 +174,9 @@ const Sidebar = ({
   expandedGroups,
   menuItems,
   onNavigate,
+  canManageHiddenProjects,
+  showHidden,
+  onShowHiddenChange,
 }) => (
   <aside
     onMouseEnter={() => !mobile && setHovering(true)}
@@ -265,7 +282,29 @@ const Sidebar = ({
 
     {/* Bottom Controls */}
     <div className="border-t border-gray-200 dark:border-gray-800 p-2 space-y-1">
-      <NotificationBell onNavigate={onNavigate || handleMenuClick} collapsed={isCollapsed && !mobile} />
+      <NotificationBell key={showHidden ? "hidden-on" : "hidden-off"} onNavigate={onNavigate || handleMenuClick} collapsed={isCollapsed && !mobile} />
+      {canManageHiddenProjects && (
+        <>
+          <label
+            className={`w-full flex items-center ${isCollapsed ? "justify-center" : "justify-between"} px-3 py-2 rounded-lg text-sm font-medium text-gray-700 dark:text-gray-300`}
+            title="Show hidden projects"
+          >
+            {(!isCollapsed || mobile) && <span>Show hidden projects</span>}
+            <Switch
+              checked={!!showHidden}
+              onCheckedChange={(checked) => onShowHiddenChange(!!checked)}
+              data-testid="show-hidden-switch"
+            />
+          </label>
+          <button
+            onClick={() => handleMenuClick("hidden-projects-log")}
+            className={`w-full text-left px-3 py-2 rounded-lg text-sm ${currentPage === "hidden-projects-log" ? "font-medium text-slate-950 dark:text-white" : "text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800"}`}
+            data-testid="nav-hidden-projects-log"
+          >
+            {(!isCollapsed || mobile) ? "Hidden projects log" : "Log"}
+          </button>
+        </>
+      )}
       <button
         onClick={() => setDarkMode(!darkMode)}
         title={darkMode ? "Light Mode" : "Dark Mode"}
@@ -317,6 +356,7 @@ function App() {
   }, [pageHistory]);
 
   const [refreshTrigger, setRefreshTrigger] = useState(0);
+  const [showHidden, setShowHiddenState] = useState(() => isShowHiddenOn());
   const [expandedGroups, setExpandedGroups] = useState({
     "projects-menu": true,
     "vendors-menu": true,
@@ -388,6 +428,10 @@ function App() {
           const response = await axios.get(`${BACKEND_URL}/api/auth/me`);
           setUser(response.data);
           localStorage.setItem("user", JSON.stringify(response.data));
+          if (!response.data?.can_manage_hidden) {
+            clearShowHidden();
+            setShowHiddenState(false);
+          }
         } catch (error) {
           handleLogout();
         }
@@ -440,8 +484,16 @@ function App() {
     localStorage.removeItem("token");
     localStorage.removeItem("user");
     localStorage.removeItem("page-history");
+    clearShowHidden();
+    setShowHiddenState(false);
     setUser(null);
     setPageHistory(["dashboard"]);
+  };
+
+  const handleShowHiddenChange = (on) => {
+    setShowHidden(on);
+    setShowHiddenState(!!on);
+    setRefreshTrigger((prev) => prev + 1);
   };
 
   const [permissions, setPermissions] = useState([]);
@@ -488,6 +540,7 @@ function App() {
         );
       }
       if (user.role === "ADMIN") return true;
+      if (pageId === "hidden-projects-log") return canManageHidden(user);
       if (pageId === "global-search" || pageId === "dashboard") return true;
       const gate = PAGE_GATE[pageId] || pageId;
       return allowedModules.includes(gate);
@@ -645,11 +698,19 @@ function App() {
         <PageWrapper id="workplace-settings" currentPage={currentPage} allowed={isAllowedPage('workplace-settings')}><WorkplaceSettings {...commonProps} /></PageWrapper>
         <PageWrapper id="tasks" currentPage={currentPage} allowed={isAllowedPage('tasks')}><Tasks {...commonProps} /></PageWrapper>
         <PageWrapper id="task-settings" currentPage={currentPage} allowed={isAllowedPage('task-settings')}><TaskSettings {...commonProps} /></PageWrapper>
+        <PageWrapper id="hidden-projects-log" currentPage={currentPage} allowed={isAllowedPage("hidden-projects-log")}>
+          <HiddenProjectsLog onBack={handleBack} canGoBack={pageHistory.length > 1} />
+        </PageWrapper>
       </>
     );
   };
 
-  const sidebarProps = { isCollapsed, collapsed, setCollapsed, setHovering, darkMode, setDarkMode, currentPage, handleMenuClick, handleLogout, toggleGroup, expandedGroups, menuItems, onNavigate: handleNavigate };
+  const sidebarProps = {
+    isCollapsed, collapsed, setCollapsed, setHovering, darkMode, setDarkMode, currentPage, handleMenuClick, handleLogout, toggleGroup, expandedGroups, menuItems, onNavigate: handleNavigate,
+    canManageHiddenProjects: canManageHidden(user),
+    showHidden: canManageHidden(user) && showHidden,
+    onShowHiddenChange: handleShowHiddenChange,
+  };
 
   if (!user) {
     return (
@@ -676,7 +737,19 @@ function App() {
             <div className="flex items-center space-x-2"><img src="/logo.png" alt="aemje" className="h-8 w-auto object-contain" /><span className="font-semibold text-gray-900 dark:text-white">aemje architect</span></div>
             <button onClick={() => setDarkMode(!darkMode)} className="text-gray-600 dark:text-gray-300">{darkMode ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}</button>
           </header>
-          <main className="flex-1 p-3 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">{renderContent()}</main>
+          {canManageHidden(user) && showHidden && (
+            <div className="bg-yellow-300 text-yellow-950 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-sm font-medium" data-testid="hidden-banner">
+              <span>Showing hidden projects – figures include them</span>
+              <button
+                type="button"
+                onClick={() => handleShowHiddenChange(false)}
+                className="px-3 py-1 rounded-md bg-yellow-950 text-yellow-50 text-xs font-semibold"
+              >
+                Turn off
+              </button>
+            </div>
+          )}
+          <main key={showHidden ? "show-hidden" : "hide-hidden"} className="flex-1 p-3 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">{renderContent()}</main>
         </div>
         <Toaster position="top-right" theme={darkMode ? "dark" : "light"} />
       </div>
