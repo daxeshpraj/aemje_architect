@@ -13,13 +13,14 @@ Server models are imported lazily: server imports the routers that import us.
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass
 
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy import and_, func, not_, or_, select, true
 from sqlalchemy.exc import IntegrityError
 
-from core.deps import get_current_user
+from core.deps import get_current_user, get_session, oauth2_scheme
 
 SHOW_HIDDEN_HEADER = "X-Show-Hidden"
 PROJECT_NOT_FOUND = "Project not found"
@@ -41,8 +42,22 @@ def can_manage_hidden(user) -> bool:
 
 
 def show_hidden_requested(request, user) -> bool:
-    """True only for a hide manager who sent the header `X-Show-Hidden: 1`."""
-    return can_manage_hidden(user) and request.headers.get(SHOW_HIDDEN_HEADER) == "1"
+    """True only for a hide manager who asked to see hidden projects.
+
+    The ask is the header `X-Show-Hidden: 1`, or on file URLs the query
+    `?show_hidden=1` (image tags cannot send headers).
+    """
+    if not can_manage_hidden(user):
+        return False
+    if request.headers.get(SHOW_HIDDEN_HEADER) == "1":
+        return True
+    path = getattr(getattr(request, "url", None), "path", "") or ""
+    query = getattr(request, "query_params", None)
+    return (
+        "/uploads/" in path
+        and query is not None
+        and query.get("show_hidden") == "1"
+    )
 
 
 @dataclass(frozen=True)
@@ -71,6 +86,72 @@ async def require_hide_manager(current_user=Depends(get_current_user)):
     if not can_manage_hidden(current_user):
         raise HTTPException(status_code=403, detail="Not enough permissions")
     return current_user
+
+
+async def require_hide_owner(
+    token: str | None = Depends(oauth2_scheme),
+    session=Depends(get_session),
+):
+    """Hide/unhide routes look absent (404) to anyone who is not a hide manager.
+
+    Missing login, bad login and a normal user all get the same 404.
+    """
+    from server import resolve_user_from_token
+
+    if not token:
+        raise HTTPException(status_code=404, detail="Not Found")
+    try:
+        user = await resolve_user_from_token(token, session)
+    except HTTPException:
+        raise HTTPException(status_code=404, detail="Not Found")
+    if not can_manage_hidden(user):
+        raise HTTPException(status_code=404, detail="Not Found")
+    return user
+
+
+# Wrong hide/unhide passwords: 5 failures inside 15 minutes lock that user
+# for 15 minutes. Kept in process memory; a restart clears it.
+_PWD_WINDOW = 15 * 60
+_PWD_LIMIT = 5
+_pwd_failures: dict[str, list[float]] = {}
+_pwd_locked_until: dict[str, float] = {}
+
+
+def check_hide_password(user, password: str, verify) -> None:
+    """403 on a wrong password, 429 while the user is locked out."""
+    now = time.time()
+    locked = _pwd_locked_until.get(user.id, 0)
+    if locked > now:
+        raise HTTPException(status_code=429, detail="Too many attempts. Try again later.")
+    if locked:
+        _pwd_locked_until.pop(user.id, None)
+        _pwd_failures.pop(user.id, None)
+
+    ok = False
+    try:
+        ok = bool(password) and verify(password, user.hashed_password)
+    except Exception:
+        ok = False
+    if ok:
+        _pwd_failures.pop(user.id, None)
+        return
+
+    recent = [t for t in _pwd_failures.get(user.id, []) if now - t < _PWD_WINDOW]
+    recent.append(now)
+    _pwd_failures[user.id] = recent
+    if len(recent) >= _PWD_LIMIT:
+        # This wrong try is still 403; the next tries are 429 for 15 minutes.
+        _pwd_locked_until[user.id] = now + _PWD_WINDOW
+    raise HTTPException(status_code=403, detail="Password incorrect")
+
+
+def hide_managers() -> set[str]:
+    return _hide_managers()
+
+
+def username_is_hide_manager(username: str | None) -> bool:
+    name = (username or "").strip().casefold()
+    return bool(name) and name in _hide_managers()
 
 
 # --- query clauses -----------------------------------------------------------

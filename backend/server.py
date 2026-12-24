@@ -59,9 +59,13 @@ from core.hidden import (  # noqa: E402
     get_visible_inquiry,
     get_visible_vendor,
     require_hide_manager,
+    require_hide_owner,
     visible_customer_clause,
     visible_inquiry_clause,
     visible_vendor_clause,
+    check_hide_password,
+    username_is_hide_manager,
+    PROJECT_NOT_FOUND,
 )
 from attendance.router import router as attendance_router  # noqa: E402
 from attendance import models as attendance_models  # noqa: E402,F401
@@ -1087,6 +1091,86 @@ async def get_projects(session: AsyncSession = Depends(get_session), current_use
     projects = result.scalars().all()
     return [await get_project_with_shares(p, session, ctx) for p in projects]
 
+
+class HideProjectsInput(PydanticBaseModel):
+    project_ids: List[str]
+    password: str
+
+
+async def _hide_or_unhide(hide: bool, body: HideProjectsInput, session: AsyncSession, user: User):
+    check_hide_password(user, body.password, verify_password)
+    raw = [i for i in (body.project_ids or []) if isinstance(i, str) and i]
+    if not raw or len(raw) > 500:
+        raise HTTPException(status_code=400, detail="Send between 1 and 500 project ids")
+    ids = list(dict.fromkeys(raw))
+
+    result = await session.execute(select(Project).where(Project.id.in_(ids)))
+    found = {p.id: p for p in result.scalars().all()}
+    if len(found) != len(ids):
+        raise HTTPException(status_code=404, detail=PROJECT_NOT_FOUND)
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    changed = 0
+    skipped = 0
+    action = "HIDE" if hide else "UNHIDE"
+    for pid in ids:
+        project = found[pid]
+        if bool(project.is_hidden) == hide:
+            skipped += 1
+            continue
+        project.is_hidden = hide
+        project.hidden_at = now if hide else None
+        project.hidden_by = user.id if hide else None
+        session.add(project)
+        session.add(ProjectHideLog(project_id=pid, action=action, user_id=user.id, created_at=now))
+        changed += 1
+    await session.commit()
+    return {"changed": changed, "skipped": skipped}
+
+
+@api_router.post("/projects/hide")
+async def hide_projects(
+    body: HideProjectsInput,
+    session: AsyncSession = Depends(get_session),
+    owner: User = Depends(require_hide_owner),
+):
+    return await _hide_or_unhide(True, body, session, owner)
+
+
+@api_router.post("/projects/unhide")
+async def unhide_projects(
+    body: HideProjectsInput,
+    session: AsyncSession = Depends(get_session),
+    owner: User = Depends(require_hide_owner),
+):
+    return await _hide_or_unhide(False, body, session, owner)
+
+
+@api_router.get("/projects/hide-log")
+async def hide_log(
+    session: AsyncSession = Depends(get_session),
+    owner: User = Depends(require_hide_owner),
+):
+    result = await session.execute(
+        select(ProjectHideLog).order_by(ProjectHideLog.created_at.desc()).limit(200)
+    )
+    rows = result.scalars().all()
+    out = []
+    for row in rows:
+        project = await session.get(Project, row.project_id)
+        actor = await session.get(User, row.user_id)
+        out.append({
+            "id": row.id,
+            "project_id": row.project_id,
+            "project_name": project.name if project else None,
+            "action": row.action,
+            "user_id": row.user_id,
+            "user": (actor.username if actor else None),
+            "time": row.created_at.isoformat() if row.created_at else None,
+        })
+    return out
+
+
 @api_router.get("/projects/{project_id}", dependencies=[Depends(require_module("projects"))])
 async def get_project(project_id: str, session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user), ctx: HiddenCtx = Depends(get_hidden_ctx)):
     project = await ensure_project_visible(session, project_id, ctx)
@@ -1519,7 +1603,15 @@ async def get_uploaded_file(
         user = await resolve_user_from_token(auth_token, session)
         if is_selfie and user.role != Role.ADMIN:
             raise HTTPException(status_code=403, detail="Not enough permissions")
-        await ensure_upload_visible(session, relative, hidden_ctx_for(request, user))
+        ctx = hidden_ctx_for(request, user)
+        # Image tags cannot send the header; owners may pass ?show_hidden=1.
+        if (
+            not ctx.show_hidden
+            and ctx.can_manage
+            and request.query_params.get("show_hidden") == "1"
+        ):
+            ctx = HiddenCtx(show_hidden=True, can_manage=True)
+        await ensure_upload_visible(session, relative, ctx)
 
     media_type = UPLOAD_MEDIA_TYPES.get(safe_path.suffix.lower(), "application/octet-stream")
     return FileResponse(safe_path, media_type=media_type, filename=safe_path.name)
@@ -3114,19 +3206,35 @@ async def get_users(session: AsyncSession = Depends(get_session), admin_user: Us
     # Return everything except hashed_password
     return [u.model_dump(exclude={"hashed_password"}) for u in users]
 
+async def _username_taken(session: AsyncSession, username: str, exclude_id: Optional[str] = None) -> bool:
+    """True if the name matches a HIDE_MANAGERS name or an existing user, ignoring case."""
+    key = (username or "").strip().casefold()
+    if not key or username_is_hide_manager(key):
+        return True
+    result = await session.execute(select(User.id, User.username))
+    for uid, existing in result.all():
+        if exclude_id and uid == exclude_id:
+            continue
+        if (existing or "").strip().casefold() == key:
+            return True
+    return False
+
+
+def _refuse_protected_account(target: User, actor: User) -> None:
+    if username_is_hide_manager(target.username) and actor.id != target.id:
+        raise HTTPException(status_code=403, detail="This account is protected")
+
+
 @api_router.post("/users")
 async def create_user(input: UserCreate, session: AsyncSession = Depends(get_session), admin_user: User = Depends(get_admin_user)):
-    # Check if username exists
-    stmt = select(User).where(User.username == input.username)
-    existing = await session.execute(stmt)
-    if existing.scalar_one_or_none():
+    if await _username_taken(session, input.username):
         raise HTTPException(status_code=400, detail="Username already exists")
 
     if not input.password or not input.password.strip():
         raise HTTPException(status_code=400, detail="Password is required")
 
     user_obj = User(
-        username=input.username,
+        username=input.username.strip(),
         full_name=input.full_name,
         hashed_password=get_password_hash(input.password),
         role=input.role,
@@ -3145,7 +3253,16 @@ async def update_user(user_id: str, input: UserCreate, session: AsyncSession = D
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-    
+
+    new_password = (input.password or "").strip()
+    password_change = bool(new_password) and new_password != "********"
+    username_change = (input.username or "") != user.username
+    role_change = input.role != user.role
+    if username_change or role_change or password_change:
+        _refuse_protected_account(user, admin_user)
+    if username_change and await _username_taken(session, input.username, exclude_id=user.id):
+        raise HTTPException(status_code=400, detail="Username already exists")
+
     user.username = input.username
     user.full_name = input.full_name
     user.role = input.role
@@ -3155,8 +3272,7 @@ async def update_user(user_id: str, input: UserCreate, session: AsyncSession = D
 
     # Only change password when a non-empty new value is explicitly sent.
     # Ignore browser autofill placeholders like "********".
-    new_password = (input.password or "").strip()
-    if new_password and new_password != "********":
+    if password_change:
         user.hashed_password = get_password_hash(new_password)
         
     await session.commit()
@@ -3170,7 +3286,8 @@ async def delete_user(user_id: str, session: AsyncSession = Depends(get_session)
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-        
+    _refuse_protected_account(user, admin_user)
+
     await session.delete(user)
     await session.commit()
     return {"message": "User deleted successfully"}

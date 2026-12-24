@@ -326,13 +326,14 @@ Where the **project name** is resolved client-side from `/projects`: `StaffTrans
 
 ---
 
-## Coverage (Steps B1 + B2)
+## Coverage (Steps B1 + B2 + C)
 
-**B1 / B2** = handled: unless a hide manager sends `X-Show-Hidden: 1`, hidden projects and their rows are treated as not existing. Helpers live in `backend/core/hidden.py`. **no project link** = nothing to filter. Paths are relative to `/api`. All 187 routes are listed.
+**B1 / B2** = handled: unless a hide manager sends `X-Show-Hidden: 1`, hidden projects and their rows are treated as not existing. Helpers live in `backend/core/hidden.py`. **C** = hide / unhide actions and owner-account protection. **no project link** = nothing to filter. Paths are relative to `/api`. All 190 routes are listed.
 
 | Area | Endpoints | Status | Note |
 |---|---|---|---|
-| Projects | `POST/GET /projects`<br>`GET/PUT/DELETE /projects/{project_id}`<br>`POST /projects/bulk-delete` | **B1** | hidden = 404; delete of hidden refused; hide fields stripped |
+| Projects | `POST/GET /projects`<br>`GET/PUT/DELETE /projects/{project_id}`<br>`POST /projects/bulk-delete` | **B1** | hidden = 404; delete of hidden refused; hide fields stripped; bulk delete is disabled (400) |
+| Hide / unhide | `POST /projects/hide`<br>`POST /projects/unhide`<br>`GET /projects/hide-log` | **C** | hide managers only; everyone else 404; password re-check |
 | Projects | `GET /analytics/project/{project_id}`<br>`POST /projects/{project_id}/distribute-profit`<br>`GET /projects/{project_id}/ledger` | **B1** | 404 if hidden |
 | Billing | `POST/GET /additional-work`<br>`PUT/DELETE /additional-work/{work_id}`<br>`POST/GET /discounts`<br>`PUT/DELETE /discounts/{discount_id}` | **B1** |  |
 | Client payments | `POST/GET /customer-payments`<br>`PUT/DELETE /customer-payments/{payment_id}` | **B1** |  |
@@ -342,7 +343,7 @@ Where the **project name** is resolved client-side from `/projects`: `StaffTrans
 | Agency / vendors | `GET /vendors`<br>`GET/PUT/DELETE /vendors/{vendor_id}`<br>`POST /vendors/bulk-delete` | **B2** | vendor with only hidden entries left out / 404; delete of a used vendor = 400 |
 | Loose expenses | `POST/GET /loose-expenses`<br>`PUT/DELETE /loose-expenses/{expense_id}` | **B1** |  |
 | Purchases | `POST/GET /purchases`<br>`PUT/DELETE /purchases/{purchase_id}` | **B1** |  |
-| Files | `GET /uploads/{file_path:path}` | **B1 + B2** | 404 for files used only by hidden purchases, task attachments or comments |
+| Files | `GET /uploads/{file_path:path}` | **B1 + B2 + C** | 404 for files used only by hidden purchases, task attachments or comments; owners may add `?show_hidden=1` |
 | Files | `POST /upload` | **no project link** |  |
 | Partner shares | `GET /partner-shares/completed-projects`<br>`POST /partner-shares`<br>`DELETE /partner-shares/{share_id}` | **B1** |  |
 | Staff | `POST /staff/bulk-delete` | **B2** | 400 if any has rows on hidden projects; SQL injection fixed |
@@ -357,7 +358,7 @@ Where the **project name** is resolved client-side from `/projects`: `StaffTrans
 | Search | `GET /search` | **B2** |  |
 | Import | `POST /import/{entity_type}` | **B2** | partner-advance: hidden or unknown project = row error |
 | DB backup | `GET/POST /admin/backups`<br>`GET/DELETE /admin/backups/{filename}` | **B2** | needs ADMIN and hide manager |
-| Admin | `POST /admin/restart` | **no project link** | has no login check at all, see open items |
+| Admin | `POST /admin/restart` | **no project link** | ADMIN login required |
 | Tasks | `GET /tasks/health`<br>`GET /tasks/people` | **no project link** |  |
 | Tasks | `GET/POST /tasks/checklist-templates`<br>`PATCH/DELETE /tasks/checklist-templates/{template_id}` | **no project link** |  |
 | Tasks | `GET/POST /tasks/statuses` | **no project link** |  |
@@ -369,7 +370,7 @@ Where the **project name** is resolved client-side from `/projects`: `StaffTrans
 | Notifications | `GET /notifications`<br>`GET /notifications/count`<br>`POST /notifications/{notification_id}/read`<br>`POST /notifications/read-all` | **B2** | links to hidden tasks/projects left out |
 | Loans | `POST/GET /personal-loans`<br>`PUT/DELETE /personal-loans/{loan_id}`<br>`POST /personal-loans/bulk-delete`<br>`GET /personal-loans/analytics/summary`<br>`GET /personal-loans/{loan_id}/details`<br>`DELETE /loan-repayments/{repayment_id}`<br>`POST /loan-repayments` | **no project link** |  |
 | Company expenses | `POST/GET /general-expenses`<br>`PUT/DELETE /general-expenses/{expense_id}`<br>`POST /general-expenses/bulk-delete`<br>`POST/GET /service-expenses`<br>`PUT/DELETE /service-expenses/{expense_id}` | **no project link** |  |
-| Auth / users / masters | `POST /auth/login`<br>`GET /auth/me`<br>`POST /auth/setup-admin`<br>`GET/POST /users`<br>`PUT/DELETE /users/{user_id}`<br>`GET/POST /masters/vendor-types`<br>`DELETE /masters/vendor-types/{vt_id}`<br>`GET/POST /masters/designations`<br>`DELETE /masters/designations/{d_id}`<br>`GET /permissions`<br>`POST /permissions/sync`<br>`GET /ping` | **no project link** |  |
+| Auth / users / masters | `POST /auth/login`<br>`GET /auth/me`<br>`POST /auth/setup-admin`<br>`GET/POST /users`<br>`PUT/DELETE /users/{user_id}`<br>`GET/POST /masters/vendor-types`<br>`DELETE /masters/vendor-types/{vt_id}`<br>`GET/POST /masters/designations`<br>`DELETE /masters/designations/{d_id}`<br>`GET /permissions`<br>`POST /permissions/sync`<br>`GET /ping` | **C** (users) | only the hide manager may change or delete their own login; usernames are unique ignoring case and may not match `HIDE_MANAGERS` |
 | Attendance | all `/attendance/...` routes (42) | **no project link** |  |
 
 Not endpoints:
@@ -382,9 +383,8 @@ Not endpoints:
 ### Still open
 
 Security
-- `POST /admin/restart` has no authentication; anyone who can reach it can stop the backend.
-- `POST /personal-loans/bulk-delete` and `DELETE /personal-loans/{id}` still build SQL from strings (bulk delete is injectable). Project update / delete routes also build SQL from strings.
-- Any ADMIN can reset a hide manager's password, or create or rename an account to a listed username.
+- `DELETE /personal-loans/{id}` still builds its delete SQL from a string. Project update / delete routes also build SQL from strings. (Loan, staff and vendor bulk deletes now use bound parameters. `POST /admin/restart` now requires an ADMIN login. Project bulk delete is disabled.)
+- A hide manager may still change or delete their own account. Password re-check failures are counted in process memory, so a server restart clears the lock.
 
 Limits of the filtering
 - Free text is not filtered: a project or client name typed into a record with no project link (company expenses, loans, unlinked staff rows or tasks, person names) stays visible.
@@ -394,10 +394,9 @@ Limits of the filtering
 - Already downloaded files, existing backup files and browser caches are out of reach.
 
 Existing bugs, not changed
-- `POST /projects/bulk-delete` always fails (`generalexpense.project_id` does not exist).
 - `DELETE /projects/{id}` fails for projects with discounts or tasks.
 - Deleting a customer who has inquiries fails with a server error.
 
 Testing and frontend
 - Tested on in-memory SQLite only, not Postgres. Needs migration `a9c1d2e3f4b5`.
-- Step D: the header toggle, loading hidden photos with the header (image tags cannot send it), and hiding the backup menu from non-owners.
+- Step D: the header toggle, loading hidden photos with `?show_hidden=1` (image tags cannot send the header), the hide / unhide screens, and hiding the backup menu from non-owners.
