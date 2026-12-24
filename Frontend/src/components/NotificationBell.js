@@ -86,7 +86,7 @@ export default function NotificationBell({ onNavigate, collapsed }) {
   }, []);
 
   const announceNew = useCallback(
-    async (prevCount, nextCount) => {
+    async (prevCount, nextCount, background = false) => {
       if (nextCount <= prevCount) return;
       setPulse(true);
       window.setTimeout(() => setPulse(false), 1800);
@@ -95,6 +95,7 @@ export default function NotificationBell({ onNavigate, collapsed }) {
       try {
         const res = await axios.get(`${API}/notifications`, {
           params: { unread: 1, limit: 10 },
+          ...(background ? { headers: { "X-Background": "1" } } : {}),
         });
         fresh = res.data.items || [];
       } catch {
@@ -136,16 +137,19 @@ export default function NotificationBell({ onNavigate, collapsed }) {
   );
 
   const loadCount = useCallback(
-    async ({ announce = true } = {}) => {
+    async ({ announce = true, background = false } = {}) => {
       try {
-        const res = await axios.get(`${API}/notifications/count`);
+        const res = await axios.get(
+          `${API}/notifications/count`,
+          background ? { headers: { "X-Background": "1" } } : undefined
+        );
         const next = res.data.unread || 0;
         const prev = unreadRef.current;
         unreadRef.current = next;
         setUnread(next);
         updateDocumentTitle(next);
         updateFaviconBadge(next);
-        if (announce) await announceNew(prev, next);
+        if (announce) await announceNew(prev, next, background);
       } catch {
         /* ignore */
       }
@@ -204,7 +208,7 @@ export default function NotificationBell({ onNavigate, collapsed }) {
   // Poll every 20s always (visible or hidden) so desktop alerts can still fire
   useEffect(() => {
     const id = setInterval(() => {
-      void loadCount({ announce: true });
+      void loadCount({ announce: true, background: true });
     }, POLL_MS);
     const onFocus = () => {
       void loadCount({ announce: true });

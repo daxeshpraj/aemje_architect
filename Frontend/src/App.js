@@ -63,6 +63,17 @@ import {
 } from "lucide-react";
 import NotificationBell from "@/components/NotificationBell";
 import HiddenProjectsLog from "@/components/HiddenProjectsLog";
+import IdleLogout from "@/components/IdleLogout";
+import ActiveSessions from "@/components/ActiveSessions";
+import {
+  IDLE_LOGOUT_MESSAGE,
+  SESSION_CHANNEL,
+  SESSION_ENDED_MESSAGE,
+  broadcastSession,
+  clearClientSession,
+  markActivity,
+  writeLoginMessage,
+} from "@/lib/sessionTimeout";
 import { Switch } from "@/components/ui/switch";
 import {
   canManageHidden,
@@ -131,19 +142,25 @@ axios.interceptors.request.use(
   }
 );
 
+let endingSession = false;
+
+function endSessionAndReload(message) {
+  if (endingSession) return;
+  endingSession = true;
+  clearClientSession();
+  clearShowHidden();
+  writeLoginMessage(message);
+  window.location.href = "/";
+}
+
 axios.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response && error.response.status === 401) {
-      localStorage.removeItem("token");
-      localStorage.removeItem("user");
-      clearShowHidden();
-      // Use setImmediate or similar to avoid state updates during render if needed, 
-      // but here we just want to trigger a redirect or state change.
-      // A simple reload is the most reliable way to reset the app state.
-      if (!window.location.pathname.includes("/login")) {
-        window.location.href = "/";
-      }
+    const status = error.response?.status;
+    const url = String(error.config?.url || "");
+    const isLogin = url.includes("/auth/login");
+    if (status === 401 && !isLogin && localStorage.getItem("token")) {
+      endSessionAndReload(SESSION_ENDED_MESSAGE);
     }
     return Promise.reject(error);
   }
@@ -433,7 +450,7 @@ function App() {
             setShowHiddenState(false);
           }
         } catch (error) {
-          handleLogout();
+          endSessionAndReload(SESSION_ENDED_MESSAGE);
         }
       }
     };
@@ -480,15 +497,65 @@ function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [user, currentPage]);
   const toggleGroup = (id) => setExpandedGroups((prev) => ({ ...prev, [id]: !prev[id] }));
-  const handleLogout = () => {
-    localStorage.removeItem("token");
-    localStorage.removeItem("user");
-    localStorage.removeItem("page-history");
+  const finishLocalLogout = (message) => {
+    clearClientSession();
     clearShowHidden();
     setShowHiddenState(false);
     setUser(null);
     setPageHistory(["dashboard"]);
+    if (message) writeLoginMessage(message);
   };
+
+  const handleLogout = async () => {
+    try {
+      await axios.post(`${BACKEND_URL}/api/auth/logout`);
+    } catch {
+      /* still clear the browser session */
+    }
+    broadcastSession("logout");
+    finishLocalLogout("");
+  };
+
+  const handleIdleLogout = async () => {
+    endingSession = true;
+    try {
+      await axios.post(`${BACKEND_URL}/api/auth/logout`);
+    } catch {
+      /* ignore */
+    }
+    broadcastSession("logout", IDLE_LOGOUT_MESSAGE);
+    finishLocalLogout(IDLE_LOGOUT_MESSAGE);
+  };
+
+  useEffect(() => {
+    if (!user) return undefined;
+    const drop = (message) => {
+      finishLocalLogout(message || SESSION_ENDED_MESSAGE);
+    };
+    let channel = null;
+    try {
+      if (typeof BroadcastChannel !== "undefined") {
+        channel = new BroadcastChannel(SESSION_CHANNEL);
+        channel.onmessage = (ev) => {
+          if (ev?.data?.type === "logout") drop(ev.data.message || "");
+        };
+      }
+    } catch {
+      channel = null;
+    }
+    const onStorage = (e) => {
+      if (e.key === "token" && !e.newValue) drop(SESSION_ENDED_MESSAGE);
+    };
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      try {
+        channel?.close();
+      } catch {
+        /* ignore */
+      }
+    };
+  }, [user]);
 
   const handleShowHiddenChange = (on) => {
     setShowHidden(on);
@@ -541,6 +608,7 @@ function App() {
       }
       if (user.role === "ADMIN") return true;
       if (pageId === "hidden-projects-log") return canManageHidden(user);
+      if (pageId === "active-sessions") return user.role === "ADMIN";
       if (pageId === "global-search" || pageId === "dashboard") return true;
       const gate = PAGE_GATE[pageId] || pageId;
       return allowedModules.includes(gate);
@@ -580,6 +648,7 @@ function App() {
       { id: "service-expenses", label: "Turnkey Common Expenses", icon: ReceiptText, type: "single" },
       { id: "reports", label: "Reports", icon: FileText, type: "single" },
       { id: "user-management", label: "User Management", icon: UserCheck, type: "single" },
+      { id: "active-sessions", label: "Active sessions", icon: Shield, type: "single" },
       { id: "role-management", label: "Role Management", icon: Shield, type: "single" },
       { id: "master-settings", label: "Master Settings", icon: Settings, type: "single" },
       { id: "database-backup", label: "Database Backup", icon: Database, type: "single" },
@@ -604,6 +673,7 @@ function App() {
       })
       .filter((item) => {
         if (item.id === "global-search" || item.id === "dashboard") return true;
+        if (item.id === "active-sessions") return user.role === "ADMIN";
         if (item.type === "single") {
           if (user.role === "ADMIN") return true;
           return isAllowedPage(item.id);
@@ -686,6 +756,7 @@ function App() {
         <PageWrapper id="partner-profit-sharing" currentPage={currentPage} allowed={isAllowedPage('partner-profit-sharing')}><PartnerProfitSharing {...commonProps} /></PageWrapper>
         <PageWrapper id="personal-loans" currentPage={currentPage} allowed={isAllowedPage('personal-loans')}><PersonalLoans {...commonProps} /></PageWrapper>
         <PageWrapper id="user-management" currentPage={currentPage} allowed={isAllowedPage('user-management')}><UserManagement {...commonProps} /></PageWrapper>
+        <PageWrapper id="active-sessions" currentPage={currentPage} allowed={isAllowedPage("active-sessions")}><ActiveSessions /></PageWrapper>
         <PageWrapper id="role-management" currentPage={currentPage} allowed={isAllowedPage('role-management')}><RoleManagement {...commonProps} /></PageWrapper>
         <PageWrapper id="master-settings" currentPage={currentPage} allowed={isAllowedPage('master-settings')}><MasterSettings {...commonProps} /></PageWrapper>
         <PageWrapper id="database-backup" currentPage={currentPage} allowed={isAllowedPage('database-backup')}><DatabaseBackup {...commonProps} /></PageWrapper>
@@ -751,6 +822,7 @@ function App() {
           )}
           <main key={showHidden ? "show-hidden" : "hide-hidden"} className="flex-1 p-3 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">{renderContent()}</main>
         </div>
+        <IdleLogout onIdleLogout={handleIdleLogout} />
         <Toaster position="top-right" theme={darkMode ? "dark" : "light"} />
       </div>
     </div>

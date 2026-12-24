@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import axios from "axios";
 import { toast } from "sonner";
-import { UserPlus, Edit2, Trash2, Shield, User as UserIcon, Loader2, RefreshCcw, HardHat } from "lucide-react";
+import { UserPlus, Edit2, Trash2, Shield, User as UserIcon, Loader2, RefreshCcw, HardHat, Unlock } from "lucide-react";
 import UserModal from "./UserModal";
 import { getFileUrl } from "@/lib/utils";
 
@@ -32,6 +32,25 @@ const UserManagement = () => {
   useEffect(() => {
     fetchUsers();
   }, []);
+
+  const isLocked = (user) => {
+    if (!user?.locked_until) return false;
+    const raw = String(user.locked_until);
+    const iso = /Z$|[+-]\d{2}:\d{2}$/.test(raw) ? raw : `${raw}Z`;
+    const until = new Date(iso).getTime();
+    return Number.isFinite(until) && until > Date.now();
+  };
+
+  const handleUnlock = async (user) => {
+    try {
+      await axios.post(`${API}/admin/users/${user.id}/unlock`);
+      toast.success("User unlocked");
+      fetchUsers();
+    } catch (error) {
+      const detail = error.response?.data?.detail;
+      toast.error(typeof detail === "string" ? detail : "Could not unlock user");
+    }
+  };
 
   const handleDelete = async (id, username) => {
     if (username === currentUser.username) {
@@ -153,6 +172,15 @@ const UserManagement = () => {
                   </td>
                   <td className="px-6 py-4 text-right">
                     <div className="flex justify-end space-x-2">
+                      {isLocked(user) && (
+                        <button
+                          onClick={() => handleUnlock(user)}
+                          className="p-2 text-gray-400 hover:text-amber-700 hover:bg-amber-50 dark:hover:bg-amber-900/20 rounded-lg transition-all"
+                          title="Unlock User"
+                        >
+                          <Unlock className="w-4 h-4" />
+                        </button>
+                      )}
                       <button
                         onClick={() => openModal(user)}
                         className="p-2 text-gray-400 hover:text-slate-900 hover:bg-slate-50 dark:hover:bg-slate-900/20 rounded-lg transition-all"

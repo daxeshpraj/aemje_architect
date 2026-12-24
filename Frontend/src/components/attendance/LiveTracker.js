@@ -163,11 +163,13 @@ export default function LiveTracker() {
   const [checkedInOnly, setCheckedInOnly] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (opts) => {
+    const background = opts && opts.background === true;
     setLoading(true);
     try {
       const res = await axios.get(`${API}/attendance/live`, {
         params: { date },
+        ...(background ? { headers: { "X-Background": "1" } } : {}),
       });
       setPayload(res.data);
       setLastUpdated(new Date());
@@ -188,7 +190,7 @@ export default function LiveTracker() {
     if (!isToday) return undefined;
 
     const tick = () => {
-      if (document.visibilityState === "visible") load();
+      if (document.visibilityState === "visible") load({ background: true });
     };
     const id = setInterval(tick, 60000);
     return () => clearInterval(id);

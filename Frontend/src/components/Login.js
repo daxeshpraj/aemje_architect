@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import axios from 'axios';
 import { Lock, User, AlertCircle, Loader2 } from 'lucide-react';
 import { clearShowHidden } from '@/lib/hiddenProjects';
+import { clearLoginMessage, markActivity, readLoginMessage } from '@/lib/sessionTimeout';
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 
@@ -9,7 +10,11 @@ const Login = ({ onLoginSuccess }) => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(() => readLoginMessage());
+
+  React.useEffect(() => {
+    clearLoginMessage();
+  }, []);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -26,10 +31,12 @@ const Login = ({ onLoginSuccess }) => {
       localStorage.setItem('token', access_token);
       localStorage.setItem('user', JSON.stringify(user));
       clearShowHidden();
+      markActivity();
 
       onLoginSuccess(user);
     } catch (err) {
-      setError(err.response?.data?.detail || 'Login failed. Please try again.');
+      const detail = err.response?.data?.detail;
+      setError(typeof detail === 'string' ? detail : 'Login failed. Please try again.');
     } finally {
       setLoading(false);
     }
