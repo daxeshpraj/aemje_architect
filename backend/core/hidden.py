@@ -89,6 +89,7 @@ async def require_hide_manager(current_user=Depends(get_current_user)):
 
 
 async def require_hide_owner(
+    request: Request,
     token: str | None = Depends(oauth2_scheme),
     session=Depends(get_session),
 ):
@@ -101,8 +102,10 @@ async def require_hide_owner(
     if not token:
         raise HTTPException(status_code=404, detail="Not Found")
     try:
-        user = await resolve_user_from_token(token, session)
-    except HTTPException:
+        user = await resolve_user_from_token(token, session, request)
+    except HTTPException as exc:
+        if exc.status_code == 401 and exc.detail == "Session expired":
+            raise
         raise HTTPException(status_code=404, detail="Not Found")
     if not can_manage_hidden(user):
         raise HTTPException(status_code=404, detail="Not Found")

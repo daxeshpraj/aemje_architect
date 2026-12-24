@@ -21,7 +21,7 @@ from enum import Enum
 from sqlmodel import SQLModel, Field, Session, create_engine, select, Relationship
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy import CheckConstraint, DateTime, text, extract, or_, cast, String, delete as sql_delete
+from sqlalchemy import CheckConstraint, DateTime, Index, text, extract, or_, cast, String, func, delete as sql_delete
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 
@@ -864,7 +864,43 @@ class User(SQLModel, table=True):
     role: Role = Role.USER
     linked_staff_id: Optional[str] = Field(default=None, foreign_key="staff.id")
     profile_image: Optional[str] = None
+    locked_until: Optional[datetime] = naive_dt(default=None)
     created_at: datetime = naive_dt(default_factory=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+
+class UserSession(SQLModel, table=True):
+    """Login session. The id is the JWT jti. Alembic-owned: keep out of create_all."""
+
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    user_id: str = Field(foreign_key="user.id", index=True)
+    created_at: datetime = naive_dt()
+    last_seen_at: datetime = naive_dt()
+    expires_at: datetime = naive_dt()
+    revoked_at: Optional[datetime] = naive_dt(default=None)
+    revoked_reason: Optional[str] = None
+    ip: Optional[str] = None
+    user_agent: Optional[str] = None
+
+
+class LoginLog(SQLModel, table=True):
+    """One row per login attempt. Alembic-owned: keep out of create_all."""
+
+    __table_args__ = (
+        CheckConstraint(
+            "reason IN ('OK', 'BAD_PASSWORD', 'UNKNOWN_USER', 'LOCKED')",
+            name="ck_loginlog_reason",
+        ),
+        Index("ix_loginlog_username_created", "username_tried", "created_at"),
+    )
+
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    username_tried: str
+    user_id: Optional[str] = Field(default=None, foreign_key="user.id")
+    success: bool
+    reason: str
+    ip: Optional[str] = None
+    user_agent: Optional[str] = None
+    created_at: datetime = naive_dt()
 
 # Module ids match RoleManagement.js / App.js PageWrapper gates.
 # Guards: require_module / require_any_module from core.deps (route dependencies=[]).
@@ -878,28 +914,12 @@ IMPORT_ENTITY_MODULES = {
 }
 
 
-async def resolve_user_from_token(token: Optional[str], session: AsyncSession) -> User:
-    credentials_exception = HTTPException(
-        status_code=401,
-        detail="Could not validate credentials",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
-    if not token:
-        raise credentials_exception
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        username: str = payload.get("sub")
-        if username is None:
-            raise credentials_exception
-    except JWTError:
-        raise credentials_exception
+async def resolve_user_from_token(
+    token: Optional[str], session: AsyncSession, request: Request
+) -> User:
+    from core.sessions import authenticate_token
 
-    statement = select(User).where(User.username == username)
-    result = await session.execute(statement)
-    user = result.scalar_one_or_none()
-    if user is None:
-        raise credentials_exception
-    return user
+    return await authenticate_token(token, session, request)
 
 
 def resolve_safe_upload_path(file_path: str) -> Path:
@@ -1012,12 +1032,10 @@ def get_password_hash(password):
 def verify_password(plain_password, hashed_password):
     return pwd_context.verify(plain_password, hashed_password)
 
-def create_access_token(data: dict):
-    to_encode = data.copy()
-    expire = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    to_encode.update({"exp": expire})
-    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
-    return encoded_jwt
+def create_access_token(data: dict, expires_at: datetime):
+    from core.sessions import encode_token
+
+    return encode_token(data["sub"], data.get("role"), data["jti"], expires_at)
 
 async def get_project_with_shares(project: Project, session: AsyncSession, ctx: HiddenCtx):
     # Get Shares
@@ -1600,7 +1618,7 @@ async def get_uploaded_file(
 
     if not is_logo:
         auth_token = bearer or token
-        user = await resolve_user_from_token(auth_token, session)
+        user = await resolve_user_from_token(auth_token, session, request)
         if is_selfie and user.role != Role.ADMIN:
             raise HTTPException(status_code=403, detail="Not enough permissions")
         ctx = hidden_ctx_for(request, user)
@@ -3115,22 +3133,59 @@ async def get_dashboard_analytics(
 
 # Auth Routes
 @api_router.post("/auth/login")
-async def login(input: LoginInput, session: AsyncSession = Depends(get_session)):
-    logger.info(f"Login attempt for user: {input.username}")
-    statement = select(User).where(User.username == input.username)
+async def login(input: LoginInput, request: Request, session: AsyncSession = Depends(get_session)):
+    from core.sessions import (
+        LOCKED_DETAIL,
+        create_session,
+        record_failed_login,
+        username_is_locked,
+        username_key,
+        write_login_log,
+    )
+
+    logger.info("Login attempt")
+    key = username_key(input.username)
+    statement = select(User).where(func.lower(User.username) == key)
     result = await session.execute(statement)
-    user = result.scalar_one_or_none()
-    
+    user = result.scalars().first()
+
+    if await username_is_locked(session, input.username, user):
+        await write_login_log(
+            session, request, input.username,
+            success=False, reason="LOCKED", user_id=user.id if user else None,
+        )
+        await session.commit()
+        raise HTTPException(status_code=429, detail=LOCKED_DETAIL)
+
     if not user:
-        logger.warning(f"Login failed: User {input.username} not found")
+        await write_login_log(
+            session, request, input.username,
+            success=False, reason="UNKNOWN_USER", user_id=None,
+        )
+        await session.commit()
         raise HTTPException(status_code=401, detail="Invalid username or password")
-        
+
     if not verify_password(input.password, user.hashed_password):
-        logger.warning(f"Login failed: Incorrect password for user {input.username}")
+        await write_login_log(
+            session, request, input.username,
+            success=False, reason="BAD_PASSWORD", user_id=user.id,
+        )
+        await session.flush()
+        await record_failed_login(session, user)
+        await session.commit()
         raise HTTPException(status_code=401, detail="Invalid username or password")
-    
-    logger.info(f"Login successful for user: {input.username}, role: {user.role}")
-    access_token = create_access_token(data={"sub": user.username, "role": user.role})
+
+    jti, expires_at = await create_session(session, request, user)
+    await write_login_log(
+        session, request, input.username,
+        success=True, reason="OK", user_id=user.id,
+    )
+    await session.commit()
+    logger.info(f"Login successful for user: {user.username}, role: {user.role}")
+    access_token = create_access_token(
+        data={"sub": user.username, "role": user.role, "jti": jti},
+        expires_at=expires_at,
+    )
     has_reports = False
     if user.linked_staff_id:
         has_reports = (
@@ -3154,6 +3209,21 @@ async def login(input: LoginInput, session: AsyncSession = Depends(get_session))
             "can_manage_hidden": can_manage_hidden(user),
         }
     }
+
+@api_router.post("/auth/logout")
+async def logout(
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    from core.sessions import current_jti, revoke_session
+
+    jti = current_jti(request)
+    if jti:
+        await revoke_session(session, jti, "LOGOUT")
+        await session.commit()
+    return {"message": "Logged out"}
+
 
 @api_router.get("/auth/me")
 async def get_me(
@@ -3274,7 +3344,16 @@ async def update_user(user_id: str, input: UserCreate, session: AsyncSession = D
     # Ignore browser autofill placeholders like "********".
     if password_change:
         user.hashed_password = get_password_hash(new_password)
-        
+
+    if password_change or role_change:
+        from core.sessions import revoke_user_sessions
+
+        await revoke_user_sessions(
+            session,
+            user.id,
+            "PASSWORD_CHANGED" if password_change else "ROLE_CHANGED",
+        )
+
     await session.commit()
     await session.refresh(user)
     return user.model_dump(exclude={"hashed_password"})
@@ -3288,6 +3367,9 @@ async def delete_user(user_id: str, session: AsyncSession = Depends(get_session)
         raise HTTPException(status_code=404, detail="User not found")
     _refuse_protected_account(user, admin_user)
 
+    from core.sessions import revoke_user_sessions
+
+    await revoke_user_sessions(session, user.id, "DELETED")
     await session.delete(user)
     await session.commit()
     return {"message": "User deleted successfully"}
@@ -4032,6 +4114,159 @@ async def delete_backup(filename: str, admin_user: User = Depends(get_admin_user
         raise HTTPException(status_code=404, detail="Backup not found")
     path.unlink()
     return {"message": "Backup deleted", "filename": filename}
+
+def _refuse_other_owner(target: User, actor: User) -> None:
+    if username_is_hide_manager(target.username) and actor.id != target.id:
+        raise HTTPException(status_code=403, detail="This account is protected")
+
+
+@api_router.get("/admin/sessions")
+async def list_sessions(
+    session: AsyncSession = Depends(get_session),
+    admin_user: User = Depends(get_admin_user),
+):
+    from core.sessions import idle_minutes, utcnow
+
+    now = utcnow()
+    idle_cut = now - timedelta(minutes=idle_minutes())
+    result = await session.execute(
+        select(UserSession, User)
+        .join(User, User.id == UserSession.user_id)
+        .where(
+            UserSession.revoked_at.is_(None),
+            UserSession.expires_at > now,
+            UserSession.last_seen_at >= idle_cut,
+        )
+        .order_by(UserSession.last_seen_at.desc())
+    )
+    rows = []
+    for sess, user in result.all():
+        if username_is_hide_manager(user.username) and user.id != admin_user.id:
+            continue
+        rows.append({
+            "id": sess.id,
+            "user_id": user.id,
+            "username": user.username,
+            "full_name": user.full_name,
+            "created_at": sess.created_at.isoformat() if sess.created_at else None,
+            "last_seen_at": sess.last_seen_at.isoformat() if sess.last_seen_at else None,
+            "ip": sess.ip,
+            "device": sess.user_agent,
+        })
+    return rows
+
+
+@api_router.post("/admin/sessions/revoke-all")
+async def revoke_all_sessions(
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+    admin_user: User = Depends(get_admin_user),
+):
+    from core.sessions import current_jti, utcnow
+
+    keep = current_jti(request)
+    now = utcnow()
+    result = await session.execute(
+        select(UserSession, User).join(User, User.id == UserSession.user_id).where(
+            UserSession.revoked_at.is_(None)
+        )
+    )
+    count = 0
+    for sess, user in result.all():
+        if keep and sess.id == keep:
+            continue
+        if username_is_hide_manager(user.username) and user.id != admin_user.id:
+            continue
+        sess.revoked_at = now
+        sess.revoked_reason = "ADMIN"
+        session.add(sess)
+        count += 1
+    await session.commit()
+    return {"revoked": count}
+
+
+@api_router.post("/admin/sessions/{session_id}/revoke")
+async def revoke_one_session(
+    session_id: str,
+    session: AsyncSession = Depends(get_session),
+    admin_user: User = Depends(get_admin_user),
+):
+    row = await session.get(UserSession, session_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    target = await session.get(User, row.user_id)
+    if target is not None:
+        _refuse_other_owner(target, admin_user)
+    from core.sessions import revoke_session
+
+    await revoke_session(session, session_id, "ADMIN")
+    await session.commit()
+    return {"message": "Session revoked"}
+
+
+@api_router.post("/admin/users/{user_id}/sessions/revoke-all")
+async def revoke_user_all_sessions(
+    user_id: str,
+    session: AsyncSession = Depends(get_session),
+    admin_user: User = Depends(get_admin_user),
+):
+    target = await session.get(User, user_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    _refuse_other_owner(target, admin_user)
+    from core.sessions import revoke_user_sessions
+
+    count = await revoke_user_sessions(session, user_id, "ADMIN")
+    await session.commit()
+    return {"revoked": count}
+
+
+@api_router.get("/admin/login-log")
+async def login_log(
+    username: Optional[str] = None,
+    success: Optional[bool] = None,
+    session: AsyncSession = Depends(get_session),
+    admin_user: User = Depends(get_admin_user),
+):
+    statement = select(LoginLog).order_by(LoginLog.created_at.desc()).limit(500)
+    if username:
+        statement = statement.where(LoginLog.username_tried == username.strip().casefold())
+    if success is not None:
+        statement = statement.where(LoginLog.success.is_(success))
+    result = await session.execute(statement)
+    return [
+        {
+            "id": row.id,
+            "username_tried": row.username_tried,
+            "user_id": row.user_id,
+            "success": row.success,
+            "reason": row.reason,
+            "ip": row.ip,
+            "user_agent": row.user_agent,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+        }
+        for row in result.scalars().all()
+    ]
+
+
+@api_router.post("/admin/users/{user_id}/unlock")
+async def unlock_user(
+    user_id: str,
+    session: AsyncSession = Depends(get_session),
+    admin_user: User = Depends(get_admin_user),
+):
+    from core.sessions import utcnow
+
+    target = await session.get(User, user_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    _refuse_other_owner(target, admin_user)
+    # Mark the lock as ended now so earlier failures do not immediately re-lock.
+    target.locked_until = utcnow()
+    session.add(target)
+    await session.commit()
+    return {"message": "User unlocked"}
+
 
 @api_router.post("/admin/restart")
 async def restart_server(admin_user: User = Depends(get_admin_user)):

@@ -11,9 +11,8 @@ import os
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from fastapi.security import OAuth2PasswordBearer
-from jose import JWTError, jwt
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -36,34 +35,13 @@ async def get_session() -> AsyncSession:
 
 
 async def get_current_user(
+    request: Request,
     token: str = Depends(oauth2_scheme),
     session: AsyncSession = Depends(get_session),
 ):
-    from server import User
+    from core.sessions import authenticate_token
 
-    credentials_exception = HTTPException(
-        status_code=401,
-        detail="Could not validate credentials",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
-    if not token:
-        raise credentials_exception
-
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        username: str = payload.get("sub")
-        if username is None:
-            raise credentials_exception
-    except JWTError:
-        raise credentials_exception
-
-    statement = select(User).where(User.username == username)
-    result = await session.execute(statement)
-    user = result.scalar_one_or_none()
-
-    if user is None:
-        raise credentials_exception
-    return user
+    return await authenticate_token(token, session, request)
 
 
 async def get_admin_user(current_user=Depends(get_current_user)):
